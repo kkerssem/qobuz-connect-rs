@@ -9,6 +9,13 @@ The reference was read at qobuz-proxy commit `1a4e0905` (2026-12-11, v1.7.x).
 File references below (`connect/ws_manager.py`, …) are paths in that repository
 under `qobuz_proxy/`.
 
+## Scope
+
+A standalone product: its own web page and config, no Loxone protocol and no
+dependency on loxone-audioserver or any other project. Other software can
+interoperate only through standard UPnP (the DIDL-Lite metadata the renderer
+receives and echoes in `GetPositionInfo`).
+
 ## What the Python version proved on our hardware
 
 Tested natively on macOS against a first-generation KEF LSX (renderer at
@@ -119,13 +126,19 @@ reports, WS token self-refresh, loop/shuffle/autoplay, multi-speaker web editor.
    desktop app's OAuth credentials. That is an unofficial use of Qobuz's API;
    we keep them in one module so they are easy to replace, and say so in the
    README.
-5. **WS token lifetime (~60 min).** Self-minting via `qws/createToken` needs
+5. **WS token lifetime (~60 min).** Self-minting via `qws/createToken`
+   (form `jwt=jwt_qws`; an older implementation also sent
+   `user_auth_token_needed=true` and `strong_auth_needed=true`) takes the
+   `X-App-Id` and `X-User-Auth-Token` headers; qobuz-proxy also sends
    `X-Session-Id` from `session/start`. Without it the speaker drops out of the
    app after an hour of idle until the app reselects it. Second slice.
 6. **Volume on fixed-volume renderers** (`volumeRemoteControl` 1 vs 2). The LSX
    supports RenderingControl; confirm range 0–100 maps 1:1.
-7. **Relationship to loxone-audioserver.** Kept separate on purpose. Possible
-   later integration: the audioserver could read our state, or we expose a
-   small HTTP API. Not designed yet.
+7. **Optional fields in `connect-to-qconnect`.** An older controller-side
+   implementation sent `jwt_qconnect` and `jwt_api` with or without
+   `endpoint`, and sometimes `become_active: true`. We require
+   `jwt_qconnect.endpoint` (as qobuz-proxy does) and ignore `become_active`.
+   If the app ever omits the endpoint, fall back to the last known one, or
+   mint one with `qws/createToken`.
 8. **Context UUID and queue version semantics** beyond echoing what `SET_STATE`
    sent — only matter once we report plays and handle autoplay.
