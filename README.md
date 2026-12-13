@@ -14,7 +14,7 @@ by Tobias Guyer.
 > **Status: first slice.** Login, discovery, one speaker, play/pause/seek/
 > volume/next track on one configured renderer. See
 > [docs/design.md](docs/design.md) for what is ported, what is not, and the
-> open questions.
+> open questions, and [docs/live-test.md](docs/live-test.md) for the hardware test.
 
 ## Read this first
 
