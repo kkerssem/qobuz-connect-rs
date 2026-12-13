@@ -45,7 +45,9 @@ impl Item {
             return None;
         }
         Some(Self {
-            queue_item_id: r.queue_item_id?,
+            // The first queue item has id 0, and the app leaves a zero out of
+            // the message (qobuz-proxy reads the proto default, 0).
+            queue_item_id: r.queue_item_id.unwrap_or(0),
             track_id: r.track_id?,
         })
     }
@@ -274,7 +276,9 @@ impl Player {
             self.queue_version = (v.major.unwrap_or(0), v.minor.unwrap_or(0));
         }
         self.next = s.next_queue_item.as_ref().and_then(Item::from_ref);
-        match decide(self.current, self.position_now(), &s) {
+        let decision = decide(self.current, self.position_now(), &s);
+        debug!(state = ?s, decision = ?decision, "set_state");
+        match decision {
             Decision::Nothing => {}
             Decision::Load {
                 item,
@@ -544,6 +548,32 @@ mod tests {
             current_queue_item: cur,
             next_queue_item: None,
         }
+    }
+
+    #[test]
+    fn first_item_without_queue_item_id_loads() {
+        // Queue item 0 arrives with the id left out.
+        let first = pb::QueueTrackRef {
+            queue_item_id: None,
+            track_id: Some(100),
+            context_uuid: None,
+        };
+        let d = decide(
+            None,
+            0,
+            &set_state(Some(playing::PLAYING), Some(0), Some(first)),
+        );
+        assert_eq!(
+            d,
+            Decision::Load {
+                item: Item {
+                    queue_item_id: 0,
+                    track_id: 100
+                },
+                start_ms: 0,
+                play: true
+            }
+        );
     }
 
     const A: Item = Item {
