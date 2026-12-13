@@ -27,7 +27,7 @@ cargo fmt --all --check
 | `src/relay.rs` | HTTPS → HTTP audio relay |
 | `src/web.rs`, `src/web.html` | Status page (`/api/status`), Qobuz login |
 | `src/status.rs` | Snapshot the player publishes for the page |
-| `Dockerfile`, `.github/workflows/image.yml` | arm64 image → `ghcr.io/kkerssem/qobuz-connect-rs` |
+| `Dockerfile` | arm64 image → `ghcr.io/kkerssem/qobuz-connect-rs`, built by `.github/workflows/ci.yml` after the checks |
 | `mikrotik/qobuz-connect.yaml` | RouterOS App (one app per speaker) |
 
 ## Rules
