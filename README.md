@@ -58,10 +58,77 @@ Then:
 | `--data-dir` | `QOBUZ_CONNECT_DATA_DIR` | `data` | `credentials.json`, `device.json` |
 | `--fixed-volume` | | off | Hide the volume control in the app |
 
-Logging: `RUST_LOG=qobuz_connect=debug`.
+Empty values count as unset. Logging: `RUST_LOG=qobuz_connect=debug`; colours
+only on a terminal (or never, with `NO_COLOR`); `LOG_TIMESTAMPS=false` leaves out
+the timestamp, for a runtime that adds its own.
 
 To find a renderer's description URL: it is the `LOCATION` header of its SSDP
 answer (for example with `gssdp-discover` or any UPnP browser).
+
+## MikroTik App
+
+The image `ghcr.io/kkerssem/qobuz-connect-rs` (arm64, about 5 MB) runs as an
+App on a MikroTik router with RouterOS 7.26 or later and the container package.
+[mikrotik/qobuz-connect.yaml](mikrotik/qobuz-connect.yaml) defines the app: one
+speaker on one renderer. The GitHub workflow builds the image and pushes
+`latest` and the short commit sha on every push to `main`.
+
+The app gets its own VETH on your LAN bridge, with its own address. The Qobuz
+app finds the speaker by mDNS, so that bridge must be the LAN the phone is on.
+The speaker answers on port 8689 (page and discovery) and port 7120 (audio for
+the renderer) of that address; no port forwarding is needed.
+
+1. **Once:** RouterOS 7.26+, the container package, container mode on
+   (`/system/device-mode/update container=yes` and the reset button), and
+   external storage for the apps.
+2. **Add the app,** from the raw GitHub URL
+   (`https://raw.githubusercontent.com/kkerssem/qobuz-connect-rs/main/mikrotik/qobuz-connect.yaml`)
+   or as an uploaded file:
+
+   ```routeros
+   /app/settings/set disk=usb1 lan-bridge=<your-bridge>
+   /app/add yaml=[/file/get qobuz-connect.yaml contents]
+   # only for a VLAN on a vlan-filtering bridge; leave out for the untagged LAN
+   /app/set qobuz-connect network-pvid=<vlan-id>
+   # plain HTTP on the app's own address, no RouterOS reverse proxy
+   /app/set qobuz-connect use-https=no
+   ```
+
+3. **Set the renderer** in the app's environment setting:
+   `qobuz-connect:QOBUZ_CONNECT_RENDERER=http://<renderer>/description.xml`,
+   and the name with `qobuz-connect:QOBUZ_CONNECT_NAME=<name>`. The YAML can't
+   be edited on the router. Without a renderer the speaker stops at startup and
+   the log says what to set.
+4. `/app/enable qobuz-connect`, give the app's VETH a static DHCP lease, open
+   `http://<app address>:8689/` and log in to Qobuz. The login and the
+   speaker's identity are kept in the app's `data` volume.
+
+**More speakers:** one app per speaker. Copy the YAML, change `name:` (for
+example `qobuz-connect-kitchen`), and add it the same way with its own
+renderer and name. Each app has its own address and data, so the ports stay
+the same.
+
+**Updating:** the app's **Update** action pulls `latest` again. To pin a
+version, use `ghcr.io/kkerssem/qobuz-connect-rs:<short sha>` as the image; each
+workflow run lists its tags.
+
+Not yet tried on a router: this setup follows the one verified for
+[nibe-hub](https://github.com/kkerssem/nibe-hub) on an RB5009. The image itself
+was checked with Apple's `container` on a Mac: it reaches the renderer, logs in
+to Qobuz over HTTPS, and serves the page.
+
+### Build the image locally
+
+With [Apple Containers](https://github.com/apple/container) on an Apple Silicon
+Mac (a native arm64 build):
+
+```bash
+container build --platform linux/arm64 -t qobuz-connect:latest .
+container run --rm -e QOBUZ_CONNECT_RENDERER=http://<renderer>/description.xml qobuz-connect:latest
+```
+
+On a Mac the container has no host networking, so the Qobuz app won't find it
+there; it is for checking the image.
 
 ## Develop
 

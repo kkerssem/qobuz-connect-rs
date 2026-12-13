@@ -1,0 +1,69 @@
+# MikroTik App definition for qobuz-connect (RouterOS 7.26+ with the container
+# package). One app is one speaker in the Qobuz app, playing on one renderer.
+#
+# This file contains no secrets and can be added as it is, from the raw GitHub
+# URL or as an uploaded file:
+#   /app/add yaml=[/file/get qobuz-connect.yaml contents]
+# Then set the renderer before /app/enable (the YAML can't be edited on the
+# router; set values in the app's environment setting as
+# qobuz-connect:KEY=value). Until it is set, the speaker stops at startup with
+# a message saying what is missing.
+#
+# The app gets its own VETH on the bridge below, with its own LAN address (give
+# it a static DHCP lease). The Qobuz app finds the speaker by mDNS, so that
+# bridge must be the LAN the phone is on. The speaker serves its page and the
+# Qobuz Connect discovery on port 8689 and the audio for the renderer on port
+# 7120 of that address. No port forwarding is needed.
+#
+# Also set /app/set qobuz-connect use-https=no before enabling: the page is
+# plain HTTP on the app's own address, and the Qobuz app connects to that
+# address directly. With the default use-https=yes the app waits for
+# RouterOS's reverse proxy.
+#
+# `lan` below is the bridge set as lan-bridge in /app/settings; put a bridge
+# name there to use another bridge. For a VLAN on a vlan-filtering bridge, set
+# the app property network-pvid after /app/add and before /app/enable:
+#   /app/set qobuz-connect network-pvid=<vlan-id>
+#
+# A second speaker is a second app: copy this file, change `name:` (and the
+# environment values), and add it the same way. Each app has its own VETH,
+# address and data volume, so the ports can stay the same.
+#
+# After enabling, open http://<app address>:8689/ and log in to Qobuz.
+
+name: qobuz-connect
+descr: Qobuz Connect speaker that plays on a UPnP/DLNA renderer
+category: multimedia
+supported-archs:
+  - arm64
+
+networks:
+  default:
+    name: lan
+    external: true
+
+volumes:
+  # the Qobuz login (credentials.json) and the speaker's identity (device.json)
+  data:
+
+services:
+  qobuz-connect:
+    image: ghcr.io/kkerssem/qobuz-connect-rs:latest
+    restart: always
+    volumes:
+      - data:/data
+    environment:
+      # the renderer's device description URL, e.g.
+      # http://192.168.1.20:8080/description.xml (see README, "Run")
+      QOBUZ_CONNECT_RENDERER: ""
+      # the speaker name shown in the Qobuz app
+      QOBUZ_CONNECT_NAME: "Qobuz Connect"
+      # highest quality asked of Qobuz: 5 MP3, 6 CD, 7 Hi-Res up to 96 kHz,
+      # 27 Hi-Res up to 192 kHz
+      QOBUZ_CONNECT_MAX_QUALITY: "27"
+      # optional: the address to announce; empty uses the app's own address
+      QOBUZ_CONNECT_ADVERTISE_IP: ""
+      QOBUZ_CONNECT_DATA_DIR: /data
+      # RouterOS adds its own timestamp to each log line
+      LOG_TIMESTAMPS: "false"
+      RUST_LOG: info
