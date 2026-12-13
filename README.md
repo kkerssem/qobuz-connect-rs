@@ -118,8 +118,8 @@ workflow run lists its tags.
   with the renderer and the name set in the app's environment
   (`qobuz-connect:QOBUZ_CONNECT_RENDERER=…`, `qobuz-connect:QOBUZ_CONNECT_NAME=…`),
   pulling the public image without a registry login.
-- Resource use (RouterOS app stats): about 0.2 % CPU and 10.3 MiB of memory.
-  For comparison, natively on an Apple Silicon Mac while playing a 24/48 track:
+- Resource use (RouterOS app stats): about 0.2 % CPU and 10.3 MiB of memory
+  while playing, down to 0.1 % CPU and 3.2 MiB idle. For comparison, natively on an Apple Silicon Mac while playing a 24/48 track:
   0.3–0.6 % of one core and 19 MB.
 
 The rest of the setup follows the one verified for
