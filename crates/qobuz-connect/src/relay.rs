@@ -35,8 +35,18 @@ struct Entry {
 #[derive(Clone)]
 pub struct Relay {
     base_url: String,
+    /// Differs per run, so a URL is never reused across restarts.
+    run: u64,
+    seq: Arc<AtomicU64>,
     entries: Arc<RwLock<VecDeque<Entry>>>,
     http: reqwest::Client,
+}
+
+/// A track's relay key: unique per registration and per run. Renderers keep
+/// state per URL: the KEF LSX resumes a URL it has seen at its old position,
+/// and some ignore SetAVTransportURI with the URL they already have.
+fn relay_key(track_id: u32, run: u64, seq: u64) -> String {
+    format!("{track_id}-{run:x}-{seq}")
 }
 
 pub fn extension(mime: &str) -> &'static str {
@@ -52,19 +62,21 @@ impl Relay {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()?;
+        let run = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         Ok(Self {
             base_url,
+            run,
+            seq: Arc::default(),
             entries: Arc::default(),
             http,
         })
     }
 
     /// Registers a Qobuz URL and returns the plain-HTTP URL for the renderer.
-    /// The key carries a counter so a replayed track gets a fresh URL (some
-    /// renderers ignore SetAVTransportURI with the URL they already have).
     pub async fn register(&self, track_id: u32, url: &str, mime: &str) -> String {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let key = format!("{track_id}-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+        let key = relay_key(track_id, self.run, self.seq.fetch_add(1, Ordering::Relaxed));
         let mut e = self.entries.write().await;
         e.push_back(Entry {
             key: key.clone(),
@@ -199,6 +211,13 @@ mod tests {
             r.register(100 + i, "u", "audio/mpeg").await;
         }
         assert!(r.lookup(key).await.is_none());
+    }
+
+    #[test]
+    fn keys_differ_per_registration_and_per_run() {
+        assert_ne!(relay_key(7, 1, 0), relay_key(7, 1, 1));
+        // A restart counts from 0 again: the run keeps the URL new.
+        assert_ne!(relay_key(7, 1, 0), relay_key(7, 2, 0));
     }
 
     #[test]

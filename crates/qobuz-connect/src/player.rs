@@ -24,6 +24,15 @@ const POLL: Duration = Duration::from_secs(1);
 /// A seek request closer than this to where we are is ignored (the app
 /// echoes our own position back in SET_STATE).
 const SEEK_TOLERANCE_MS: u32 = 2_000;
+/// After a seek, the renderer reopens the stream and may report PAUSED or
+/// STOPPED for a few seconds (the KEF LSX: 2–3 s). Not a real pause or end.
+const SEEK_GRACE: Duration = Duration::from_secs(5);
+/// How long to keep retrying the seek when a track starts partway in.
+const START_SEEK_WINDOW: Duration = Duration::from_secs(8);
+/// How long to wait, muted, for the renderer to play from the start position.
+const START_LAND_WINDOW: Duration = Duration::from_secs(6);
+/// Without a pause after the start seek, trust the position after this long.
+const START_TRUST_AFTER: Duration = Duration::from_millis(2_000);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -101,6 +110,22 @@ pub fn decide(current: Option<Item>, position_ms: u32, s: &pb::SrvrRndrSetState)
     }
 }
 
+/// A poll result to ignore: the renderer is still settling after a seek.
+pub fn settling_after_seek(state: State, ts: TransportState, since_seek: Option<Duration>) -> bool {
+    state == State::Playing
+        && matches!(
+            ts,
+            TransportState::Paused | TransportState::Stopped | TransportState::NoMedia
+        )
+        && since_seek.is_some_and(|d| d < SEEK_GRACE)
+}
+
+/// The renderer plays from (about) the start position, so it can be unmuted.
+pub fn landed(ts: TransportState, position_ms: Option<u32>, start_ms: u32) -> bool {
+    ts == TransportState::Playing
+        && position_ms.is_some_and(|p| p.saturating_add(SEEK_TOLERANCE_MS) >= start_ms)
+}
+
 /// The wire report for a player state.
 pub fn report(
     state: State,
@@ -153,6 +178,8 @@ pub struct Player {
     volume: u32,
     seen_playing: bool,
     loaded_at: Instant,
+    /// Set by a seek, cleared once the renderer reports PLAYING again.
+    seeked_at: Option<Instant>,
     paused_stop_polls: u8,
 }
 
@@ -182,6 +209,7 @@ impl Player {
             volume: 0,
             seen_playing: false,
             loaded_at: Instant::now(),
+            seeked_at: None,
             paused_stop_polls: 0,
         }
     }
@@ -240,6 +268,11 @@ impl Player {
                 }
                 self.active = false;
                 self.state = State::Stopped;
+                // The track is no longer on the renderer: switching back must
+                // reload it at the app's position, not resume a stopped
+                // renderer (which restarts it from 0 and refuses Seek).
+                self.on_renderer = false;
+                self.seeked_at = None;
                 info!("renderer deactivated");
             }
             SessionEvent::SetState(s) => {
@@ -306,10 +339,11 @@ impl Player {
                 playing_state,
             } => {
                 if let Some(p) = seek_ms {
-                    if self.on_renderer
-                        && let Err(e) = self.renderer.seek(p).await
-                    {
-                        warn!(error = %e, "seek failed");
+                    if self.on_renderer {
+                        match self.renderer.seek(p).await {
+                            Ok(()) => self.seeked_at = Some(Instant::now()),
+                            Err(e) => warn!(error = %e, "seek failed"),
+                        }
                     }
                     self.set_position(p);
                 }
@@ -356,6 +390,7 @@ impl Player {
     async fn start(&mut self, item: Item, start_ms: u32) {
         self.current = Some(item);
         self.on_renderer = false;
+        self.seeked_at = None;
         self.state = State::Loading;
         self.set_position(start_ms);
         self.send_state().await;
@@ -416,19 +451,31 @@ impl Player {
             bits = file.bit_depth,
             "playing"
         );
+        // A renderer left PAUSED or PLAYING (for example on a stream from a
+        // previous run) can fail a new URI with ERROR_OCCURRED and never
+        // fetch it (the KEF LSX does). Stop it first.
+        if let Ok(
+            ts @ (TransportState::Playing | TransportState::Paused | TransportState::Transitioning),
+        ) = self.renderer.transport_state().await
+        {
+            debug!(transport = ?ts, "stopping renderer before a new track");
+            if let Err(e) = self.renderer.stop().await {
+                debug!(error = %e, "stop before new track failed");
+            }
+        }
         self.renderer.set_uri(&url, &didl).await?;
-        self.renderer.play().await?;
         if start_ms > SEEK_TOLERANCE_MS {
-            // Most renderers refuse Seek while still TRANSITIONING.
-            for _ in 0..20 {
-                if self.renderer.transport_state().await.ok() == Some(TransportState::Playing) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            // Renderers like the KEF LSX refuse Seek until audio is already
+            // coming out, so the start of the track would be heard first.
+            // Mute until the renderer plays from the start position.
+            let muted = self.mute_for_start().await;
+            let r = self.play_from(start_ms).await;
+            if muted {
+                self.unmute_after_start().await;
             }
-            if let Err(e) = self.renderer.seek(start_ms).await {
-                warn!(error = %e, "start seek failed");
-            }
+            r?;
+        } else {
+            self.renderer.play().await?;
         }
         self.send(codec::file_audio_quality_changed(
             file.format_id,
@@ -436,6 +483,78 @@ impl Player {
             file.bit_depth,
         ))
         .await;
+        Ok(())
+    }
+
+    /// Mute for a start seek. True when we muted (and must unmute).
+    async fn mute_for_start(&self) -> bool {
+        if self.renderer.muted().await.ok().flatten() == Some(true) {
+            return false; // Muted by the listener: leave it alone.
+        }
+        match self.renderer.set_mute(true).await {
+            Ok(()) => true,
+            Err(e) => {
+                debug!(error = %e, "cannot mute for start seek");
+                false
+            }
+        }
+    }
+
+    async fn unmute_after_start(&self) {
+        for attempt in 1..=3 {
+            match self.renderer.set_mute(false).await {
+                Ok(()) => return,
+                Err(e) => warn!(attempt, error = %e, "unmute after start seek failed"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Play, seek to `start_ms` as soon as the renderer accepts it, and wait
+    /// until it plays from there (or give up after a few seconds).
+    async fn play_from(&mut self, start_ms: u32) -> anyhow::Result<()> {
+        self.renderer.play().await?;
+        let deadline = Instant::now() + START_SEEK_WINDOW;
+        let mut tries = 0u32;
+        loop {
+            tries += 1;
+            match self.renderer.seek(start_ms).await {
+                Ok(()) => break,
+                Err(e) if Instant::now() < deadline => {
+                    debug!(tries, error = %e, "start seek refused");
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(e) => {
+                    warn!(start_ms, tries, error = %e, "start seek failed");
+                    return Ok(());
+                }
+            }
+        }
+        self.seeked_at = Some(Instant::now());
+        let seeked = Instant::now();
+        let deadline = seeked + START_LAND_WINDOW;
+        // Some renderers report the new position at once while still playing
+        // buffered audio from before the seek; the LSX pauses to reopen the
+        // stream first. Trust the position after that pause, or after a while.
+        let mut reopened = false;
+        while Instant::now() < deadline {
+            let ts = self.renderer.transport_state().await.ok();
+            reopened |= ts.is_some_and(|ts| ts != TransportState::Playing);
+            let pos = self.renderer.position().await.ok().flatten();
+            let trusted = reopened || seeked.elapsed() > START_TRUST_AFTER;
+            if trusted && ts.is_some_and(|ts| landed(ts, pos, start_ms)) {
+                info!(
+                    start_ms,
+                    tries,
+                    reopened,
+                    wait_ms = seeked.elapsed().as_millis() as u64,
+                    "start seek landed"
+                );
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        warn!(start_ms, "start seek did not land in time");
         Ok(())
     }
 
@@ -447,9 +566,14 @@ impl Player {
                 return;
             }
         };
+        if settling_after_seek(self.state, ts, self.seeked_at.map(|t| t.elapsed())) {
+            debug!(transport = ?ts, "renderer settling after seek");
+            return;
+        }
         match (self.state, ts) {
             (State::Playing, TransportState::Playing) => {
                 self.seen_playing = true;
+                self.seeked_at = None;
                 if let Ok(Some(p)) = self.renderer.position().await {
                     self.set_position(p);
                 }
@@ -493,9 +617,10 @@ impl Player {
         if let Some(next) = self.next.take() {
             self.start(next, 0).await;
         } else {
+            // Keep the last track: PLAY after the end of the queue (the app
+            // sends no item then) starts it again from the beginning.
             self.state = State::Stopped;
             self.on_renderer = false;
-            self.current = None;
             self.set_position(0);
             self.send_state().await;
         }
@@ -572,6 +697,99 @@ mod tests {
                 },
                 start_ms: 0,
                 play: true
+            }
+        );
+    }
+
+    #[test]
+    fn pause_right_after_seek_is_ignored() {
+        let just = Some(Duration::from_secs(2));
+        assert!(settling_after_seek(
+            State::Playing,
+            TransportState::Paused,
+            just
+        ));
+        assert!(settling_after_seek(
+            State::Playing,
+            TransportState::Stopped,
+            just
+        ));
+        assert!(settling_after_seek(
+            State::Playing,
+            TransportState::NoMedia,
+            just
+        ));
+    }
+
+    #[test]
+    fn pause_long_after_seek_or_without_seek_counts() {
+        let long = Some(SEEK_GRACE + Duration::from_secs(1));
+        assert!(!settling_after_seek(
+            State::Playing,
+            TransportState::Paused,
+            long
+        ));
+        assert!(!settling_after_seek(
+            State::Playing,
+            TransportState::Paused,
+            None
+        ));
+    }
+
+    #[test]
+    fn settling_only_hides_playing_to_not_playing() {
+        let just = Some(Duration::from_secs(1));
+        assert!(!settling_after_seek(
+            State::Playing,
+            TransportState::Playing,
+            just
+        ));
+        assert!(!settling_after_seek(
+            State::Paused,
+            TransportState::Stopped,
+            just
+        ));
+    }
+
+    #[test]
+    fn switch_back_to_same_track_keeps_the_app_position() {
+        // What the app sends when it selects this speaker again: the loaded
+        // track, a position, PLAYING. The player starts it there.
+        let d = decide(
+            Some(A),
+            0,
+            &set_state(Some(playing::PLAYING), Some(104_328), Some(item(1, 100))),
+        );
+        assert_eq!(
+            d,
+            Decision::Control {
+                seek_ms: Some(104_328),
+                playing_state: Some(playing::PLAYING)
+            }
+        );
+    }
+
+    #[test]
+    fn start_seek_lands_only_near_the_target() {
+        // Still playing the start of the track: keep muted.
+        assert!(!landed(TransportState::Playing, Some(1_500), 45_778));
+        // Reopening the stream after the seek.
+        assert!(!landed(TransportState::Paused, Some(45_800), 45_778));
+        assert!(!landed(TransportState::Playing, None, 45_778));
+        // Playing from the target (position may lag a little).
+        assert!(landed(TransportState::Playing, Some(45_000), 45_778));
+        assert!(landed(TransportState::Playing, Some(46_200), 45_778));
+    }
+
+    #[test]
+    fn play_after_queue_end_restarts_the_kept_track() {
+        // The app sends PLAYING with no item; the ended track is still kept.
+        let d = decide(Some(A), 0, &set_state(Some(playing::PLAYING), None, None));
+        assert_eq!(
+            d,
+            Decision::Control {
+                seek_ms: None,
+                playing_state: Some(playing::PLAYING)
             }
         );
     }

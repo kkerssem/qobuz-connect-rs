@@ -44,6 +44,15 @@ impl TransportState {
     }
 }
 
+/// A UPnP boolean: 1/0, true/false, yes/no.
+fn parse_bool(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Service control URLs from a device description.
 pub fn parse_description(xml: &str, description_url: &Url) -> Result<(String, Url, Option<Url>)> {
     let doc = roxmltree::Document::parse(xml).context("device description is not XML")?;
@@ -325,6 +334,40 @@ impl Renderer {
         Ok(xml_value(&x, "CurrentVolume").and_then(|v| v.trim().parse().ok()))
     }
 
+    /// `None` when the renderer has no RenderingControl or does not say.
+    pub async fn muted(&self) -> Result<Option<bool>> {
+        let Some(rc) = &self.rendering_control else {
+            return Ok(None);
+        };
+        let x = self
+            .soap(
+                rc,
+                RENDERING_CONTROL,
+                "GetMute",
+                &[("InstanceID", "0"), ("Channel", "Master")],
+            )
+            .await?;
+        Ok(xml_value(&x, "CurrentMute").and_then(|v| parse_bool(&v)))
+    }
+
+    pub async fn set_mute(&self, mute: bool) -> Result<()> {
+        let Some(rc) = &self.rendering_control else {
+            anyhow::bail!("renderer has no RenderingControl");
+        };
+        self.soap(
+            rc,
+            RENDERING_CONTROL,
+            "SetMute",
+            &[
+                ("InstanceID", "0"),
+                ("Channel", "Master"),
+                ("DesiredMute", if mute { "1" } else { "0" }),
+            ],
+        )
+        .await
+        .map(drop)
+    }
+
     pub async fn set_volume(&self, v: u32) -> Result<()> {
         let Some(rc) = &self.rendering_control else {
             warn!("renderer has no RenderingControl, volume ignored");
@@ -364,6 +407,15 @@ mod tests {
   </serviceList>
  </device>
 </root>"#;
+
+    #[test]
+    fn upnp_bools() {
+        assert_eq!(parse_bool("1"), Some(true));
+        assert_eq!(parse_bool(" True "), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("no"), Some(false));
+        assert_eq!(parse_bool(""), None);
+    }
 
     #[test]
     fn description_resolves_control_urls() {
