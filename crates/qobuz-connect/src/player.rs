@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::connect::SessionEvent;
 use crate::connect::codec::{self, StateReport, buffer, playing};
-use crate::qobuz::{Qobuz, TrackMeta};
+use crate::qobuz::{Qobuz, TrackMeta, Unavailable};
 use crate::relay::Relay;
 use crate::status::{self, Link, Status};
 use crate::upnp::{self, Renderer, TransportState};
@@ -35,6 +35,11 @@ const START_SEEK_WINDOW: Duration = Duration::from_secs(8);
 const START_LAND_WINDOW: Duration = Duration::from_secs(6);
 /// Without a pause after the start seek, trust the position after this long.
 const START_TRUST_AFTER: Duration = Duration::from_millis(2_000);
+/// How long to wait for the server to name the track after one Qobuz has no
+/// stream for (we ask it to move on with NEXT).
+const SKIP_WAIT: Duration = Duration::from_secs(10);
+/// Stop after this many unplayable tracks in a row instead of asking on.
+const MAX_SKIPS: u32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -208,6 +213,11 @@ pub struct Player {
     /// Set by a seek, cleared once the renderer reports PLAYING again.
     seeked_at: Option<Instant>,
     paused_stop_polls: u8,
+    /// A track Qobuz has no stream for, and when we asked the server for the
+    /// next one. The app keeps seeing it as loading meanwhile.
+    skipping: Option<(Item, Instant)>,
+    /// Unplayable tracks in a row.
+    skips: u32,
     /// For the web page.
     status: watch::Sender<Status>,
     link: Link,
@@ -247,6 +257,8 @@ impl Player {
             loaded_at: Instant::now(),
             seeked_at: None,
             paused_stop_polls: 0,
+            skipping: None,
+            skips: 0,
             status,
             link: Link::Waiting,
             meta: None,
@@ -302,6 +314,7 @@ impl Player {
                     None => return,
                 },
                 _ = poll.tick() => {
+                    self.check_skip_timeout().await;
                     if matches!(self.state, State::Playing | State::Paused) && self.on_renderer {
                         self.poll().await;
                     }
@@ -354,10 +367,12 @@ impl Player {
             }
             SessionEvent::Active(true) => {
                 self.active = true;
+                // Without a volume from the renderer (none, or no
+                // RenderingControl) report nothing rather than 0.
                 if let Ok(Some(v)) = self.renderer.volume().await {
                     self.volume = v;
+                    self.send(codec::volume_changed(v)).await;
                 }
-                self.send(codec::volume_changed(self.volume)).await;
                 self.send_state().await;
             }
             SessionEvent::Active(false) => {
@@ -371,6 +386,8 @@ impl Player {
                 // renderer (which restarts it from 0 and refuses Seek).
                 self.on_renderer = false;
                 self.seeked_at = None;
+                self.skipping = None;
+                self.skips = 0;
                 info!("renderer deactivated");
                 self.publish();
             }
@@ -382,6 +399,10 @@ impl Player {
                 }
             }
             SessionEvent::SetVolume { volume, delta } => {
+                if self.renderer.rendering_control.is_none() {
+                    debug!("set volume ignored: renderer has no RenderingControl");
+                    return;
+                }
                 let target = match (volume, delta) {
                     (Some(v), _) => v,
                     (None, Some(d)) => (self.volume as i64 + d as i64).clamp(0, 100) as u32,
@@ -419,25 +440,29 @@ impl Player {
                 play: true,
             } => self.start(item, start_ms).await,
             Decision::Load { item, start_ms, .. } => {
-                // Remember it; it goes to the renderer on play.
+                // Remember it; it goes to the renderer on play. Stop the old
+                // track first: the metadata can take seconds.
+                if self.state == State::Playing {
+                    self.renderer.stop().await.ok();
+                }
                 self.current = Some(item);
                 self.on_renderer = false;
                 self.duration_ms = 0;
                 self.quality = None;
+                self.skipping = None;
+                self.skips = 0;
+                self.paused_stop_polls = 0;
+                self.state = if s.playing_state == Some(playing::STOPPED) {
+                    State::Stopped
+                } else {
+                    State::Paused
+                };
                 self.meta = match self.qobuz.track(item.track_id).await {
                     Ok(m) => Some(m),
                     Err(e) => {
                         debug!(track_id = item.track_id, error = %e, "no track metadata");
                         None
                     }
-                };
-                if self.state == State::Playing {
-                    self.renderer.stop().await.ok();
-                }
-                self.state = if s.playing_state == Some(playing::STOPPED) {
-                    State::Stopped
-                } else {
-                    State::Paused
                 };
                 self.set_position(start_ms);
                 self.send_state().await;
@@ -446,6 +471,19 @@ impl Player {
                 seek_ms,
                 playing_state,
             } => {
+                if let Some((failed, _)) = self.skipping
+                    && self.current == Some(failed)
+                {
+                    // Still on the unplayable track: a pause or stop wins over
+                    // the skip; anything else waits for the next item.
+                    match playing_state {
+                        Some(playing::PAUSED) => self.end_skip(State::Paused),
+                        Some(playing::STOPPED) => self.end_skip(State::Stopped),
+                        _ => debug!("waiting for the track after an unavailable one"),
+                    }
+                    self.send_state().await;
+                    return;
+                }
                 if let Some(p) = seek_ms {
                     if self.on_renderer {
                         match self.renderer.seek(p).await {
@@ -477,6 +515,7 @@ impl Player {
                         match self.renderer.pause().await {
                             Ok(()) => {
                                 self.state = State::Paused;
+                                self.paused_stop_polls = 0;
                                 self.set_position(p);
                             }
                             Err(e) => warn!(error = %e, "pause failed"),
@@ -513,14 +552,66 @@ impl Player {
                 self.seen_playing = false;
                 self.loaded_at = Instant::now();
                 self.paused_stop_polls = 0;
+                self.skipping = None;
+                self.skips = 0;
                 self.set_position(start_ms);
+            }
+            Err(e) if e.downcast_ref::<Unavailable>().is_some() => {
+                warn!(track_id = item.track_id, error = %e, "track not available");
+                self.skip_unavailable(item).await;
+                return;
             }
             Err(e) => {
                 warn!(track_id = item.track_id, error = %e, "could not start track");
+                self.skipping = None;
                 self.state = State::Stopped;
             }
         }
         self.send_state().await;
+    }
+
+    /// Qobuz has no stream for `item`: keep the app on "loading" and ask the
+    /// server for the next queue item, which arrives as a SET_STATE.
+    async fn skip_unavailable(&mut self, item: Item) {
+        self.skips += 1;
+        if self.skips > MAX_SKIPS {
+            warn!(
+                skips = MAX_SKIPS,
+                "too many unavailable tracks in a row, stopping"
+            );
+            self.end_skip(State::Stopped);
+            self.send_state().await;
+            return;
+        }
+        info!(track_id = item.track_id, "asking for the next track");
+        self.skipping = Some((item, Instant::now()));
+        self.state = State::Loading;
+        self.duration_ms = 0;
+        self.set_position(0);
+        self.send_state().await;
+        self.send(codec::renderer_action_next()).await;
+    }
+
+    /// Leaves the unplayable track in `state`.
+    fn end_skip(&mut self, state: State) {
+        self.skipping = None;
+        self.skips = 0;
+        self.state = state;
+        self.set_position(0);
+    }
+
+    /// Stops when the server never named a track after an unplayable one.
+    async fn check_skip_timeout(&mut self) {
+        if let Some((item, at)) = self.skipping
+            && at.elapsed() > SKIP_WAIT
+        {
+            warn!(
+                track_id = item.track_id,
+                "no next track after an unavailable one, stopping"
+            );
+            self.end_skip(State::Stopped);
+            self.send_state().await;
+        }
     }
 
     async fn load(&mut self, item: Item, start_ms: u32) -> anyhow::Result<()> {
@@ -709,6 +800,7 @@ impl Player {
                 info!("renderer paused outside qobuz");
                 let p = self.position_now();
                 self.state = State::Paused;
+                self.paused_stop_polls = 0;
                 self.set_position(p);
                 self.send_state().await;
             }
@@ -1028,9 +1120,19 @@ mod tests {
         mpsc::Sender<SessionEvent>,
         mpsc::Receiver<pb::QConnectMessage>,
     ) {
+        test_player_with_queue(2)
+    }
+
+    fn test_player_with_queue(
+        out_cap: usize,
+    ) -> (
+        Player,
+        mpsc::Sender<SessionEvent>,
+        mpsc::Receiver<pb::QConnectMessage>,
+    ) {
         let dir = std::env::temp_dir().join(format!("qc-player-test-{}", std::process::id()));
         let (ev_tx, ev_rx) = mpsc::channel(8);
-        let (out_tx, out_rx) = mpsc::channel(2);
+        let (out_tx, out_rx) = mpsc::channel(out_cap);
         let (status_tx, _) = watch::channel(Status::new(27));
         let p = Player::new(
             Renderer::for_test("http://127.0.0.1:9/"),
@@ -1112,5 +1214,91 @@ mod tests {
         );
         let r = report(State::Playing, 42_000, 1, 99, 180_000, None, (0, 0));
         assert_eq!(r.position_timestamp_ms, 1);
+    }
+
+    /// The message types sent so far.
+    fn sent(out: &mut mpsc::Receiver<pb::QConnectMessage>) -> Vec<i32> {
+        std::iter::from_fn(|| out.try_recv().ok())
+            .filter_map(|m| m.message_type)
+            .collect()
+    }
+
+    fn skipping_player() -> (Player, mpsc::Receiver<pb::QConnectMessage>) {
+        let (mut p, _tx, out) = test_player_with_queue(16);
+        p.active = true;
+        p.current = Some(A);
+        (p, out)
+    }
+
+    #[tokio::test]
+    async fn unavailable_track_reports_loading_and_asks_for_next() {
+        let (mut p, mut out) = skipping_player();
+        p.skip_unavailable(A).await;
+        assert_eq!(p.state, State::Loading);
+        assert_eq!(p.skipping.map(|(i, _)| i), Some(A));
+        assert_eq!(
+            sent(&mut out),
+            vec![
+                codec::msg::RNDR_SRVR_STATE_UPDATED,
+                codec::msg::RNDR_SRVR_RENDERER_ACTION
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_wins_over_a_pending_skip() {
+        let (mut p, _out) = skipping_player();
+        p.skip_unavailable(A).await;
+        // The app replays the failed item with PLAYING: keep waiting.
+        p.set_state(set_state(
+            Some(playing::PLAYING),
+            Some(0),
+            Some(item(1, 100)),
+        ))
+        .await;
+        assert_eq!(p.state, State::Loading);
+        assert!(p.skipping.is_some());
+        p.set_state(set_state(Some(playing::PAUSED), None, Some(item(1, 100))))
+            .await;
+        assert_eq!(p.state, State::Paused);
+        assert!(p.skipping.is_none());
+    }
+
+    #[tokio::test]
+    async fn too_many_unavailable_tracks_stop() {
+        let (mut p, mut out) = skipping_player();
+        p.skips = MAX_SKIPS;
+        p.skip_unavailable(A).await;
+        assert_eq!(p.state, State::Stopped);
+        assert!(p.skipping.is_none());
+        assert_eq!(sent(&mut out), vec![codec::msg::RNDR_SRVR_STATE_UPDATED]);
+    }
+
+    #[tokio::test]
+    async fn no_next_track_in_time_stops() {
+        let (mut p, _out) = skipping_player();
+        p.skip_unavailable(A).await;
+        p.check_skip_timeout().await;
+        assert_eq!(p.state, State::Loading, "still within the wait");
+        let long_ago = Instant::now()
+            .checked_sub(SKIP_WAIT + Duration::from_secs(1))
+            .unwrap();
+        p.skipping = Some((A, long_ago));
+        p.check_skip_timeout().await;
+        assert_eq!(p.state, State::Stopped);
+        assert!(p.skipping.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_volume_reported_without_rendering_control() {
+        let (mut p, _tx, mut out) = test_player_with_queue(16);
+        p.renderer.rendering_control = None;
+        p.handle(SessionEvent::Active(true)).await;
+        p.handle(SessionEvent::SetVolume {
+            volume: Some(30),
+            delta: None,
+        })
+        .await;
+        assert_eq!(sent(&mut out), vec![codec::msg::RNDR_SRVR_STATE_UPDATED]);
     }
 }

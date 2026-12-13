@@ -147,8 +147,34 @@ async fn connect(State(d): State<Discovery>, body: axum::body::Bytes) -> Respons
     Json(json!({})).into_response()
 }
 
-/// Registers the speaker on the LAN. Keep the daemon alive while announcing.
-pub fn announce(device: &Device, ip: IpAddr, port: u16) -> anyhow::Result<ServiceDaemon> {
+/// The speaker's mDNS record, announced while this lives.
+pub struct Announcement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Announcement {
+    /// Sends the goodbye so the app drops the speaker at once, then stops
+    /// the daemon. Waits at most a second for each.
+    pub fn withdraw(self) {
+        let wait = std::time::Duration::from_secs(1);
+        match self.daemon.unregister(&self.fullname) {
+            Ok(rx) => {
+                if rx.recv_timeout(wait).is_err() {
+                    warn!("mdns goodbye not confirmed");
+                }
+            }
+            Err(e) => warn!(error = %e, "mdns unregister failed"),
+        }
+        if let Ok(rx) = self.daemon.shutdown() {
+            rx.recv_timeout(wait).ok();
+        }
+        info!("mdns service withdrawn");
+    }
+}
+
+/// Registers the speaker on the LAN. Keep the result alive while announcing.
+pub fn announce(device: &Device, ip: IpAddr, port: u16) -> anyhow::Result<Announcement> {
     let daemon = ServiceDaemon::new()?;
     // Only the interface we advertise: joining every bridge/VPN interface
     // can leave the LAN one out.
@@ -165,9 +191,10 @@ pub fn announce(device: &Device, ip: IpAddr, port: u16) -> anyhow::Result<Servic
         ("device_uuid", uuid.as_str()),
     ];
     let info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, ip, port, &props[..])?;
+    let fullname = info.get_fullname().to_string();
     daemon.register(info)?;
     info!(name = %device.name, instance, %ip, port, "mdns service registered");
-    Ok(daemon)
+    Ok(Announcement { daemon, fullname })
 }
 
 #[cfg(test)]

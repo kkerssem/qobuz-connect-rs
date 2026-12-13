@@ -155,8 +155,8 @@ async fn audio(
     };
     let status = upstream.status();
     if !status.is_success() {
-        warn!(key, %status, "relay upstream refused");
-        return (StatusCode::BAD_GATEWAY, format!("upstream {status}")).into_response();
+        warn!(key, %status, range = ?range, "relay upstream refused");
+        return refused(status, upstream.headers());
     }
     info!(
         key,
@@ -195,9 +195,39 @@ async fn audio(
     b.body(Body::from_stream(stream)).unwrap_or_default()
 }
 
+/// What the renderer gets when the CDN says no. A client error (416 for a
+/// range past the end, 403/404 for an expired link) goes through as is, so
+/// the renderer sees what really happened; a server error is a 502.
+fn refused(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Response {
+    if !status.is_client_error() {
+        return (StatusCode::BAD_GATEWAY, format!("upstream {status}")).into_response();
+    }
+    let mut b = Response::builder().status(status.as_u16());
+    if let Some(v) = headers.get(header::CONTENT_RANGE) {
+        b = b.header(header::CONTENT_RANGE, v);
+    }
+    b.body(Body::empty()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_errors_pass_through_server_errors_become_502() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(header::CONTENT_RANGE, "bytes */1000".parse().unwrap());
+        let r = refused(reqwest::StatusCode::RANGE_NOT_SATISFIABLE, &h);
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes */1000");
+        let r = refused(reqwest::StatusCode::FORBIDDEN, &Default::default());
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = refused(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            &Default::default(),
+        );
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    }
 
     #[tokio::test]
     async fn register_builds_url_and_evicts_old_entries() {

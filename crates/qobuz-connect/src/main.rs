@@ -11,14 +11,14 @@ mod upnp;
 mod web;
 
 use std::io::IsTerminal;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::sync::{mpsc, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use connect::{Device, DeviceType};
@@ -101,11 +101,42 @@ fn parse_quality(s: &str) -> Result<u32, String> {
 /// The local address on the route to `target`. No packet is sent.
 fn local_ip_towards(target: &str) -> Result<IpAddr> {
     let url = url::Url::parse(target)?;
-    let host = url.host_str().context("renderer url has no host")?;
-    let port = url.port_or_known_default().unwrap_or(80);
-    let sock = UdpSocket::bind("0.0.0.0:0")?;
-    sock.connect((host, port))?;
+    // `socket_addrs` takes IPv6 hosts without their brackets, and names too.
+    let to = url
+        .socket_addrs(|| Some(80))?
+        .into_iter()
+        .next()
+        .context("renderer url has no host")?;
+    let sock = UdpSocket::bind(SocketAddr::new(unspecified(to.ip()), 0))?;
+    sock.connect(to)?;
     Ok(sock.local_addr()?.ip())
+}
+
+/// The any-address of `ip`'s family, to listen where `ip` is reachable.
+fn unspecified(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    }
+}
+
+/// Ctrl-C, or SIGTERM from a service manager or `container stop`.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                return;
+            }
+            Err(e) => warn!(error = %e, "cannot listen for SIGTERM"),
+        }
+    }
+    tokio::signal::ctrl_c().await.ok();
 }
 
 /// A stable device id, created on first start.
@@ -195,7 +226,8 @@ async fn main() -> Result<()> {
     let qobuz = Arc::new(qobuz::Qobuz::new(&args.data_dir)?);
     qobuz.load_cached().await;
 
-    let relay = relay::Relay::new(format!("http://{ip}:{}", args.relay_port))?;
+    // SocketAddr puts an IPv6 address in brackets, as a URL needs.
+    let relay = relay::Relay::new(format!("http://{}", SocketAddr::new(ip, args.relay_port)))?;
     let (tokens_tx, tokens_rx) = watch::channel(None);
     let (out_tx, out_rx) = mpsc::channel(64);
     let (ev_tx, ev_rx) = mpsc::channel(64);
@@ -211,7 +243,7 @@ async fn main() -> Result<()> {
             .router(),
         );
 
-    let _mdns = connect::discovery::announce(&device, ip, args.http_port)?;
+    let mdns = connect::discovery::announce(&device, ip, args.http_port)?;
 
     let session = connect::session::Session {
         device: device.clone(),
@@ -231,18 +263,27 @@ async fn main() -> Result<()> {
 
     info!(
         name = %device.name,
-        page = %format!("http://{ip}:{}/", args.http_port),
+        page = %format!("http://{}/", SocketAddr::new(ip, args.http_port)),
         "qobuz-connect ready"
     );
-    let any = SocketAddr::from(([0, 0, 0, 0], 0));
-    tokio::select! {
-        r = serve(SocketAddr::new(any.ip(), args.http_port), site, "web") => r?,
-        r = serve(SocketAddr::new(any.ip(), args.relay_port), relay.router(), "relay") => r?,
-        _ = session.run() => error!("session task ended"),
-        _ = player.run() => error!("player task ended"),
-        _ = tokio::signal::ctrl_c() => info!("shutting down"),
+    let any = unspecified(ip);
+    // A task that ends is an error, so a service manager restarts us.
+    let result = tokio::select! {
+        r = serve(SocketAddr::new(any, args.http_port), site, "web") => r,
+        r = serve(SocketAddr::new(any, args.relay_port), relay.router(), "relay") => r,
+        _ = session.run() => Err(anyhow::anyhow!("session task ended")),
+        _ = player.run() => Err(anyhow::anyhow!("player task ended")),
+        _ = shutdown_signal() => {
+            info!("shutting down");
+            Ok(())
+        }
+    };
+    if let Err(e) = &result {
+        error!(error = %e, "stopping");
     }
-    Ok(())
+    // Leave the app's speaker list now, not when the record times out.
+    mdns.withdraw();
+    result
 }
 
 #[cfg(test)]
@@ -278,6 +319,31 @@ mod tests {
         let e = args(&["--renderer", "  "]).unwrap_err().to_string();
         assert!(e.contains("QOBUZ_CONNECT_RENDERER"), "{e}");
         assert!(args(&["--renderer", "x", "--advertise-ip", "nope"]).is_err());
+    }
+
+    #[test]
+    fn route_to_an_ipv6_renderer() {
+        // Loopback routes without a network; brackets must not reach connect.
+        assert_eq!(
+            local_ip_towards("http://[::1]:8080/d.xml").unwrap(),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            local_ip_towards("http://127.0.0.1/d.xml").unwrap(),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn listen_on_the_advertised_family() {
+        assert_eq!(
+            unspecified("10.0.0.5".parse().unwrap()),
+            "0.0.0.0".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            unspecified("fe80::1".parse().unwrap()),
+            "::".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]

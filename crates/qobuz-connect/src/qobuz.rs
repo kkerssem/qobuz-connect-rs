@@ -40,6 +40,24 @@ pub struct FileUrl {
     pub bit_depth: u32,
 }
 
+/// Qobuz answered but has no stream for the track (not in this region, not
+/// streamable, removed). Skipping it makes sense; a network or login failure
+/// would fail every track the same way, so it is not this.
+#[derive(Debug)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not available: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// A `session/start` without `expires_at` is reused for this long. A session
+/// Qobuz drops earlier is caught by the 401/403 retry in `file_url`.
+const SESSION_DEFAULT_S: u64 = 600;
+
 /// Track metadata from `track/get`.
 #[derive(Debug, Clone, Default)]
 pub struct TrackMeta {
@@ -178,6 +196,18 @@ async fn restrict(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// A `file_url_once` failure: worth one more try with a new session, or not.
+enum Retry {
+    Session,
+    No(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Retry {
+    fn from(e: anyhow::Error) -> Self {
+        Retry::No(e)
+    }
 }
 
 trait IfEmpty {
@@ -341,7 +371,10 @@ impl Qobuz {
             .and_then(Value::as_str)
             .context("session/start: no session_id")?
             .to_string();
-        let exp = v.get("expires_at").and_then(Value::as_u64).unwrap_or(0);
+        let exp = v
+            .get("expires_at")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| now_s() + SESSION_DEFAULT_S);
         debug!(expires_at = exp, "qobuz streaming session started");
         *s = Some((id.clone(), exp));
         Ok(id)
@@ -350,6 +383,26 @@ impl Qobuz {
     /// `track/getFileUrl` at up to `format_id` (5, 6, 7, 27). Qobuz returns
     /// the best version the track has up to that.
     pub async fn file_url(&self, track_id: u32, format_id: u32) -> Result<FileUrl> {
+        match self.file_url_once(track_id, format_id).await {
+            Err(Retry::Session) => {
+                // The cached streaming session may have expired early.
+                debug!(
+                    track_id,
+                    "getFileUrl refused, starting a new streaming session"
+                );
+                *self.session.lock().await = None;
+                match self.file_url_once(track_id, format_id).await {
+                    Err(Retry::Session) => bail!("track/getFileUrl {track_id}: refused"),
+                    Err(Retry::No(e)) => Err(e),
+                    Ok(f) => Ok(f),
+                }
+            }
+            Err(Retry::No(e)) => Err(e),
+            Ok(f) => Ok(f),
+        }
+    }
+
+    async fn file_url_once(&self, track_id: u32, format_id: u32) -> Result<FileUrl, Retry> {
         let session = match self.session_id().await {
             Ok(s) => Some(s),
             Err(e) => {
@@ -368,6 +421,7 @@ impl Qobuz {
             ],
             &ts,
         );
+        let used_session = session.is_some();
         let mut req = self
             .http
             .get(format!("{API_BASE}/track/getFileUrl"))
@@ -383,13 +437,22 @@ impl Qobuz {
         if let Some(s) = session {
             req = req.header("X-Session-Id", s);
         }
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(anyhow::Error::from)?;
         let status = resp.status();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
-        if !status.is_success() {
-            bail!("track/getFileUrl {track_id}: HTTP {status}: {v}");
+        match status.as_u16() {
+            200..=299 => parse_file_url(&v, format_id).ok_or_else(|| {
+                Retry::No(Unavailable(format!("track {track_id} has no url: {v}")).into())
+            }),
+            401 | 403 if used_session => Err(Retry::Session),
+            // Not 400: a bad signature fails every track the same way.
+            404 => Err(Retry::No(
+                Unavailable(format!("track/getFileUrl {track_id}: HTTP {status}: {v}")).into(),
+            )),
+            _ => Err(Retry::No(anyhow::anyhow!(
+                "track/getFileUrl {track_id}: HTTP {status}: {v}"
+            ))),
         }
-        parse_file_url(&v, format_id).with_context(|| format!("track {track_id} has no url: {v}"))
     }
 
     /// `track/get` metadata.
