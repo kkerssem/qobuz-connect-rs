@@ -33,5 +33,11 @@ cargo fmt --all --check
 - Never type or store the user's Qobuz password; login is OAuth on qobuz.com.
 - Do not commit `data/`, `credentials.json`, `device.json`.
 - Live tests need the Qobuz app on a phone and a renderer on the LAN. On macOS
-  run the binary from a terminal that has local-network access (the agent's
-  sandboxed shell does not).
+  the user runs the binary from their own terminal (the app finds it by mDNS;
+  running it from the agent's sandboxed shell is untested).
+- The agent's shell does reach LAN hosts over plain HTTP: use it while
+  debugging to ask the renderer directly (SOAP `GetTransportInfo`,
+  `GetMediaInfo`, `GetMute`, `GetVolume` on its control URLs) or to fetch from
+  the relay (`curl -r 0-15 http://<us>:7120/audio/<key>.flac`). Read-only
+  queries only: do not send Play, Stop or Seek to a speaker someone is
+  listening to.
