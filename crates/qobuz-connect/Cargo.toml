@@ -1,0 +1,36 @@
+[package]
+name = "qobuz-connect"
+description = "Virtual Qobuz Connect speaker that plays on UPnP/DLNA renderers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "qobuz-connect"
+path = "src/main.rs"
+
+[dependencies]
+qconnect-proto = { path = "../qconnect-proto" }
+anyhow = "1"
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+md-5 = "0.11"
+mdns-sd = "0.21"
+prost.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls", "stream"] }
+roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

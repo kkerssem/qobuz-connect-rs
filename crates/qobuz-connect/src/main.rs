@@ -1,0 +1,183 @@
+//! qobuz-connect: a virtual Qobuz Connect speaker that plays on a UPnP/DLNA
+//! renderer. Rust port of qobuz-proxy (MIT, © 2026 leolobato), built on the
+//! Qobuz Connect reverse engineering in StreamCore32.
+
+mod connect;
+mod player;
+mod qobuz;
+mod relay;
+mod upnp;
+mod web;
+
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use tokio::sync::{mpsc, watch};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+use connect::{Device, DeviceType};
+
+#[derive(Debug, Parser)]
+#[command(version, about)]
+struct Args {
+    /// Speaker name shown in the Qobuz app.
+    #[arg(long, env = "QOBUZ_CONNECT_NAME", default_value = "Qobuz Connect")]
+    name: String,
+    /// Renderer device description URL, e.g. http://192.168.10.211:8080/description.xml
+    #[arg(long, env = "QOBUZ_CONNECT_RENDERER")]
+    renderer: String,
+    /// Highest quality to ask Qobuz for: 5 MP3, 6 CD, 7 hi-res ≤96 kHz, 27 hi-res ≤192 kHz.
+    #[arg(long, env = "QOBUZ_CONNECT_MAX_QUALITY", default_value_t = 27, value_parser = parse_quality)]
+    max_quality: u32,
+    /// App icon.
+    #[arg(long, value_enum, default_value_t = DeviceType::Speaker)]
+    device_type: DeviceType,
+    /// Web page and Qobuz Connect discovery port.
+    #[arg(long, env = "QOBUZ_CONNECT_HTTP_PORT", default_value_t = 8689)]
+    http_port: u16,
+    /// Audio relay port the renderer fetches streams from.
+    #[arg(long, env = "QOBUZ_CONNECT_RELAY_PORT", default_value_t = 7120)]
+    relay_port: u16,
+    /// LAN address to announce and give the renderer. Default: the address
+    /// this machine uses to reach the renderer.
+    #[arg(long, env = "QOBUZ_CONNECT_ADVERTISE_IP")]
+    advertise_ip: Option<IpAddr>,
+    /// Where credentials.json and device.json live.
+    #[arg(long, env = "QOBUZ_CONNECT_DATA_DIR", default_value = "data")]
+    data_dir: PathBuf,
+    /// The renderer's volume is fixed: the app shows no volume control.
+    #[arg(long)]
+    fixed_volume: bool,
+}
+
+fn parse_quality(s: &str) -> Result<u32, String> {
+    match s.parse() {
+        Ok(q @ (5 | 6 | 7 | 27)) => Ok(q),
+        _ => Err("expected 5, 6, 7 or 27".into()),
+    }
+}
+
+/// The local address on the route to `target`. No packet is sent.
+fn local_ip_towards(target: &str) -> Result<IpAddr> {
+    let url = url::Url::parse(target)?;
+    let host = url.host_str().context("renderer url has no host")?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.connect((host, port))?;
+    Ok(sock.local_addr()?.ip())
+}
+
+/// A stable device id, created on first start.
+fn device_uuid(data_dir: &Path) -> Result<uuid::Uuid> {
+    let path = data_dir.join("device.json");
+    if let Ok(raw) = std::fs::read(&path) {
+        let v: serde_json::Value = serde_json::from_slice(&raw)?;
+        if let Some(u) = v.get("uuid").and_then(|u| u.as_str()) {
+            return Ok(uuid::Uuid::parse_str(u)?);
+        }
+    }
+    let u = uuid::Uuid::new_v4();
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(
+        &path,
+        serde_json::json!({ "uuid": u.to_string() }).to_string(),
+    )?;
+    Ok(u)
+}
+
+async fn serve(addr: SocketAddr, router: axum::Router, what: &'static str) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {what} on {addr}"))?;
+    info!(%addr, what, "listening");
+    axum::serve(listener, router).await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,mdns_sd=warn")),
+        )
+        .init();
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
+    let args = Args::parse();
+
+    let ip = match args.advertise_ip {
+        Some(ip) => ip,
+        None => local_ip_towards(&args.renderer)?,
+    };
+    let device = Arc::new(Device {
+        name: args.name.clone(),
+        uuid: device_uuid(&args.data_dir)?,
+        device_type: args.device_type,
+        max_quality: args.max_quality,
+        volume_control: !args.fixed_volume,
+    });
+
+    let renderer = upnp::Renderer::from_description(&args.renderer)
+        .await
+        .with_context(|| format!("renderer {}", args.renderer))?;
+    info!(renderer = %renderer.friendly_name, av_transport = %renderer.av_transport, "renderer found");
+
+    let qobuz = Arc::new(qobuz::Qobuz::new(&args.data_dir)?);
+    qobuz.load_cached().await;
+
+    let relay = relay::Relay::new(format!("http://{ip}:{}", args.relay_port))?;
+    let (tokens_tx, tokens_rx) = watch::channel(None);
+    let (out_tx, out_rx) = mpsc::channel(64);
+    let (ev_tx, ev_rx) = mpsc::channel(64);
+
+    let site = web::Web {
+        qobuz: qobuz.clone(),
+        device: device.clone(),
+        renderer_name: renderer.friendly_name.clone(),
+    }
+    .router()
+    .merge(
+        connect::discovery::Discovery {
+            device: device.clone(),
+            tokens: tokens_tx,
+        }
+        .router(),
+    );
+
+    let _mdns = connect::discovery::announce(&device, ip, args.http_port)?;
+
+    let session = connect::session::Session {
+        device: device.clone(),
+        tokens: tokens_rx,
+        outgoing: out_rx,
+        events: ev_tx,
+    };
+    let player = player::Player::new(
+        renderer,
+        qobuz.clone(),
+        relay.clone(),
+        out_tx,
+        args.max_quality,
+    );
+
+    info!(
+        name = %device.name,
+        page = %format!("http://{ip}:{}/", args.http_port),
+        "qobuz-connect ready"
+    );
+    let any = SocketAddr::from(([0, 0, 0, 0], 0));
+    tokio::select! {
+        r = serve(SocketAddr::new(any.ip(), args.http_port), site, "web") => r?,
+        r = serve(SocketAddr::new(any.ip(), args.relay_port), relay.router(), "relay") => r?,
+        _ = session.run() => error!("session task ended"),
+        _ = player.run(ev_rx) => error!("player task ended"),
+        _ = tokio::signal::ctrl_c() => info!("shutting down"),
+    }
+    Ok(())
+}

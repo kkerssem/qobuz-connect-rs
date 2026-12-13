@@ -1,0 +1,5 @@
+/target
+/data
+credentials.json
+device.json
+*.log

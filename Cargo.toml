@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/qconnect-proto", "crates/qobuz-connect"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/kkerssem/qobuz-connect-rs"
+rust-version = "1.88"
+
+[workspace.dependencies]
+prost = "0.14"
