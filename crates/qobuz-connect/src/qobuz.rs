@@ -146,6 +146,40 @@ pub fn parse_track(v: &Value) -> TrackMeta {
     }
 }
 
+/// Writes a file only its owner can read: it holds the Qobuz user token.
+async fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let (path, data) = (path.to_path_buf(), data.to_vec());
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&path)?;
+        // `mode` only applies to a new file; an older one may be world-readable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(&data)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Makes an existing file owner-only. No-op off Unix.
+async fn restrict(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 trait IfEmpty {
     fn if_empty(self, f: impl FnOnce() -> String) -> String;
 }
@@ -183,6 +217,10 @@ impl Qobuz {
             warn!(path = %self.creds_path.display(), "unreadable credentials file");
             return;
         };
+        // Files saved by older versions were readable by everyone.
+        if let Err(e) = restrict(&self.creds_path).await {
+            warn!(error = %e, path = %self.creds_path.display(), "cannot make credentials file private");
+        }
         match self.user_login(&c.user_auth_token).await {
             Ok(Some(_)) | Err(_) => {
                 info!(user_id = %c.user_id, "qobuz credentials loaded");
@@ -250,7 +288,7 @@ impl Qobuz {
         if let Some(dir) = self.creds_path.parent() {
             tokio::fs::create_dir_all(dir).await.ok();
         }
-        tokio::fs::write(&self.creds_path, serde_json::to_vec_pretty(&c)?).await?;
+        write_private(&self.creds_path, &serde_json::to_vec_pretty(&c)?).await?;
         info!(user_id = %c.user_id, "qobuz login saved");
         *self.creds.write().await = Some(c.clone());
         *self.session.lock().await = None;
@@ -383,6 +421,23 @@ impl Qobuz {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credentials_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("qc-creds-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        // An older, world-readable file is tightened on rewrite.
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, b"{}").await.unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn md5_hex_known_value() {

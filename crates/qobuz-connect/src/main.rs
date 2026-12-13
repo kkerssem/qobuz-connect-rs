@@ -223,6 +223,7 @@ async fn main() -> Result<()> {
         renderer,
         qobuz.clone(),
         relay.clone(),
+        ev_rx,
         out_tx,
         args.max_quality,
         status_tx,
@@ -238,7 +239,7 @@ async fn main() -> Result<()> {
         r = serve(SocketAddr::new(any.ip(), args.http_port), site, "web") => r?,
         r = serve(SocketAddr::new(any.ip(), args.relay_port), relay.router(), "relay") => r?,
         _ = session.run() => error!("session task ended"),
-        _ = player.run(ev_rx) => error!("player task ended"),
+        _ = player.run() => error!("player task ended"),
         _ = tokio::signal::ctrl_c() => info!("shutting down"),
     }
     Ok(())

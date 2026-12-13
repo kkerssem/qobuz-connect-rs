@@ -10,6 +10,15 @@ use url::Url;
 
 const AV_TRANSPORT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+/// Time limit for a read-only query (`Get*`). The player polls every second
+/// and must not hang on a renderer that went away.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A read-only action: asked once with a short time limit. The next poll asks
+/// again anyway; commands that change state are retried once instead.
+fn is_query(action: &str) -> bool {
+    action.starts_with("Get")
+}
 
 /// A renderer found by its description URL (e.g. `http://ip:8080/description.xml`).
 #[derive(Debug, Clone)]
@@ -290,16 +299,20 @@ impl Renderer {
         args: &[(&str, &str)],
     ) -> Result<String> {
         let body = soap_envelope(service, action, args);
+        let query = is_query(action);
+        let attempts = if query { 1 } else { 2 };
         let mut last = None;
-        for attempt in 0..2 {
-            let r = self
+        for attempt in 0..attempts {
+            let mut req = self
                 .http
                 .post(url.clone())
                 .header("Content-Type", "text/xml; charset=\"utf-8\"")
                 .header("SOAPAction", format!("\"{service}#{action}\""))
-                .body(body.clone())
-                .send()
-                .await;
+                .body(body.clone());
+            if query {
+                req = req.timeout(QUERY_TIMEOUT);
+            }
+            let r = req.send().await;
             match r {
                 Ok(resp) if resp.status().is_success() => return Ok(resp.text().await?),
                 Ok(resp) => {
@@ -317,7 +330,7 @@ impl Renderer {
                 }
                 Err(e) => last = Some(e.into()),
             }
-            if attempt == 0 {
+            if attempt + 1 < attempts {
                 debug!(action, "soap retry");
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
@@ -463,6 +476,29 @@ mod tests {
   </serviceList>
  </device>
 </root>"#;
+
+    #[test]
+    fn only_get_actions_are_queries() {
+        for a in [
+            "GetTransportInfo",
+            "GetPositionInfo",
+            "GetVolume",
+            "GetMute",
+        ] {
+            assert!(is_query(a), "{a}");
+        }
+        for a in [
+            "Play",
+            "Pause",
+            "Stop",
+            "Seek",
+            "SetAVTransportURI",
+            "SetVolume",
+            "SetMute",
+        ] {
+            assert!(!is_query(a), "{a}");
+        }
+    }
 
     #[test]
     fn upnp_bools() {

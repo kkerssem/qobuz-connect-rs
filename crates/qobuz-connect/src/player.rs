@@ -6,6 +6,7 @@
 //! renderer is polled every second and state goes out every 5 s while playing
 //! and on every change.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -171,8 +172,22 @@ impl State {
     }
 }
 
+/// An event that ends a wait for the renderer: the app wants something else
+/// (another track, a pause, a seek) or the session changed.
+pub fn interrupts(ev: &SessionEvent) -> bool {
+    !matches!(
+        ev,
+        SessionEvent::SetVolume { .. }
+            | SessionEvent::SetMaxQuality(_)
+            | SessionEvent::Active(true)
+    )
+}
+
 pub struct Player {
     renderer: Renderer,
+    events: mpsc::Receiver<SessionEvent>,
+    /// Events read early (while waiting on the renderer), handled first.
+    pending: VecDeque<SessionEvent>,
     qobuz: Arc<Qobuz>,
     relay: Relay,
     out: mpsc::Sender<pb::QConnectMessage>,
@@ -205,12 +220,15 @@ impl Player {
         renderer: Renderer,
         qobuz: Arc<Qobuz>,
         relay: Relay,
+        events: mpsc::Receiver<SessionEvent>,
         out: mpsc::Sender<pb::QConnectMessage>,
         max_quality: u32,
         status: watch::Sender<Status>,
     ) -> Self {
         Self {
             renderer,
+            events,
+            pending: VecDeque::new(),
             qobuz,
             relay,
             out,
@@ -270,12 +288,16 @@ impl Player {
         });
     }
 
-    pub async fn run(mut self, mut events: mpsc::Receiver<SessionEvent>) {
+    pub async fn run(mut self) {
         let mut poll = tokio::time::interval(POLL);
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         loop {
+            if let Some(ev) = self.pending.pop_front() {
+                self.handle(ev).await;
+                continue;
+            }
             tokio::select! {
-                ev = events.recv() => match ev {
+                ev = self.events.recv() => match ev {
                     Some(ev) => self.handle(ev).await,
                     None => return,
                 },
@@ -291,6 +313,17 @@ impl Player {
                 }
             }
         }
+    }
+
+    /// Reads the events that arrived meanwhile into `pending`, in order. True
+    /// when one of them should cut a wait for the renderer short.
+    fn interrupted(&mut self) -> bool {
+        let mut cut = self.pending.iter().any(interrupts);
+        while let Ok(ev) = self.events.try_recv() {
+            cut |= interrupts(&ev);
+            self.pending.push_back(ev);
+        }
+        cut
     }
 
     fn position_now(&self) -> u32 {
@@ -603,6 +636,10 @@ impl Player {
         let deadline = Instant::now() + START_SEEK_WINDOW;
         let mut tries = 0u32;
         loop {
+            if self.interrupted() {
+                info!(start_ms, tries, "start seek abandoned for a newer command");
+                return Ok(());
+            }
             tries += 1;
             match self.renderer.seek(start_ms).await {
                 Ok(()) => break,
@@ -624,6 +661,10 @@ impl Player {
         // stream first. Trust the position after that pause, or after a while.
         let mut reopened = false;
         while Instant::now() < deadline {
+            if self.interrupted() {
+                info!(start_ms, "start seek wait cut short by a newer command");
+                return Ok(());
+            }
             let ts = self.renderer.transport_state().await.ok();
             reopened |= ts.is_some_and(|ts| ts != TransportState::Playing);
             let pos = self.renderer.position().await.ok().flatten();
@@ -729,9 +770,18 @@ impl Player {
         self.send(codec::state_updated(&r)).await;
     }
 
+    /// Never waits: the session task may itself be waiting to hand us an
+    /// event, and waiting on each other would stall both. Everything sent is
+    /// current state that the next report repeats, so a full queue drops it.
     async fn send(&self, m: pb::QConnectMessage) {
-        if self.active {
-            self.out.send(m).await.ok();
+        if !self.active {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(m)) = self.out.try_send(m) {
+            warn!(
+                message_type = m.message_type.unwrap_or_default(),
+                "qconnect send queue full, message dropped"
+            );
         }
     }
 }
@@ -971,6 +1021,78 @@ mod tests {
             decide(None, 0, &set_state(Some(2), None, None)),
             Decision::Nothing
         );
+    }
+
+    fn test_player() -> (
+        Player,
+        mpsc::Sender<SessionEvent>,
+        mpsc::Receiver<pb::QConnectMessage>,
+    ) {
+        let dir = std::env::temp_dir().join(format!("qc-player-test-{}", std::process::id()));
+        let (ev_tx, ev_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(2);
+        let (status_tx, _) = watch::channel(Status::new(27));
+        let p = Player::new(
+            Renderer::for_test("http://127.0.0.1:9/"),
+            Arc::new(Qobuz::new(&dir).unwrap()),
+            Relay::new("http://127.0.0.1:7120".into()).unwrap(),
+            ev_rx,
+            out_tx,
+            27,
+            status_tx,
+        );
+        (p, ev_tx, out_rx)
+    }
+
+    #[test]
+    fn only_commands_interrupt_a_wait() {
+        assert!(interrupts(&SessionEvent::SetState(set_state(
+            Some(playing::PAUSED),
+            None,
+            None
+        ))));
+        assert!(interrupts(&SessionEvent::Active(false)));
+        assert!(interrupts(&SessionEvent::Disconnected));
+        assert!(!interrupts(&SessionEvent::SetVolume {
+            volume: Some(10),
+            delta: None
+        }));
+        assert!(!interrupts(&SessionEvent::SetMaxQuality(6)));
+        assert!(!interrupts(&SessionEvent::Active(true)));
+    }
+
+    #[tokio::test]
+    async fn interrupted_keeps_events_in_order() {
+        let (mut p, tx, _out) = test_player();
+        tx.send(SessionEvent::SetMaxQuality(6)).await.unwrap();
+        assert!(!p.interrupted(), "quality change does not cut the wait");
+        tx.send(SessionEvent::SetState(set_state(
+            Some(playing::PAUSED),
+            None,
+            None,
+        )))
+        .await
+        .unwrap();
+        assert!(p.interrupted());
+        // Still interrupted while the command waits to be handled.
+        assert!(p.interrupted());
+        assert!(matches!(p.pending[0], SessionEvent::SetMaxQuality(6)));
+        assert!(matches!(p.pending[1], SessionEvent::SetState(_)));
+        assert_eq!(p.pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn send_drops_instead_of_waiting_on_a_full_queue() {
+        let (mut p, _tx, mut out) = test_player();
+        p.active = true;
+        for v in 0..5 {
+            // Would hang here if `send` waited for room (queue holds 2).
+            p.send(codec::volume_changed(v)).await;
+        }
+        let first = out.try_recv().unwrap();
+        assert_eq!(first.rndr_srvr_volume_changed.unwrap().volume, Some(0));
+        assert!(out.try_recv().is_ok());
+        assert!(out.try_recv().is_err());
     }
 
     #[test]
