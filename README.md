@@ -70,7 +70,7 @@ answer (for example with `gssdp-discover` or any UPnP browser).
 The image `ghcr.io/kkerssem/qobuz-connect-rs` (arm64, about 5 MB) runs as an
 App on a MikroTik router with RouterOS 7.26 or later and the container package.
 [mikrotik/qobuz-connect.yaml](mikrotik/qobuz-connect.yaml) defines the app: one
-speaker on one renderer. The GitHub workflow builds the image and pushes
+speaker on one renderer. The CI workflow checks the code, then builds the image and pushes
 `latest` and the short commit sha on every push to `main`.
 
 The app gets its own VETH on your LAN bridge, with its own address. The Qobuz

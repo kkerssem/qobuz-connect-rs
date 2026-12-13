@@ -1,7 +1,7 @@
 # Builds qobuz-connect as a static musl binary in a small image.
 #   container build --platform linux/arm64 -t qobuz-connect:latest .
 # A MikroTik App pulls it from ghcr.io (see README, "MikroTik App"); the
-# GitHub Actions workflow pushes it there on every push to main.
+# CI workflow (.github/workflows/ci.yml) pushes it there on every push to main.
 # On an Apple Silicon Mac this is a native build (no emulation).
 FROM rust:1-alpine AS build
 # aws-lc-sys (rustls' crypto) compiles C; protox needs nothing beyond Rust.
