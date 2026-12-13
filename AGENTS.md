@@ -25,7 +25,8 @@ cargo fmt --all --check
 | `src/qobuz.rs` | OAuth, signed API calls, `getFileUrl` |
 | `src/upnp.rs` | Description, SOAP, DIDL-Lite |
 | `src/relay.rs` | HTTPS → HTTP audio relay |
-| `src/web.rs` | Login page |
+| `src/web.rs`, `src/web.html` | Status page (`/api/status`), Qobuz login |
+| `src/status.rs` | Snapshot the player publishes for the page |
 
 ## Rules
 
