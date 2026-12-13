@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qconnect_proto as pb;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::connect::SessionEvent;
 use crate::connect::codec::{self, StateReport, buffer, playing};
 use crate::qobuz::{Qobuz, TrackMeta};
 use crate::relay::Relay;
+use crate::status::{self, Link, Status};
 use crate::upnp::{self, Renderer, TransportState};
 
 const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -159,6 +160,17 @@ pub fn report(
     }
 }
 
+impl State {
+    fn name(self) -> &'static str {
+        match self {
+            State::Stopped => "stopped",
+            State::Loading => "loading",
+            State::Playing => "playing",
+            State::Paused => "paused",
+        }
+    }
+}
+
 pub struct Player {
     renderer: Renderer,
     qobuz: Arc<Qobuz>,
@@ -181,6 +193,11 @@ pub struct Player {
     /// Set by a seek, cleared once the renderer reports PLAYING again.
     seeked_at: Option<Instant>,
     paused_stop_polls: u8,
+    /// For the web page.
+    status: watch::Sender<Status>,
+    link: Link,
+    meta: Option<TrackMeta>,
+    quality: Option<String>,
 }
 
 impl Player {
@@ -190,6 +207,7 @@ impl Player {
         relay: Relay,
         out: mpsc::Sender<pb::QConnectMessage>,
         max_quality: u32,
+        status: watch::Sender<Status>,
     ) -> Self {
         Self {
             renderer,
@@ -211,7 +229,45 @@ impl Player {
             loaded_at: Instant::now(),
             seeked_at: None,
             paused_stop_polls: 0,
+            status,
+            link: Link::Waiting,
+            meta: None,
+            quality: None,
         }
+    }
+
+    /// Hand the web page a fresh snapshot.
+    fn publish(&self) {
+        let track = self.current.map(|item| {
+            let m = self.meta.clone().unwrap_or_default();
+            status::Track {
+                track_id: item.track_id,
+                title: m.title,
+                artist: m.artist,
+                album: m.album,
+                art_url: m.art_url,
+                duration_ms: if self.duration_ms > 0 {
+                    self.duration_ms
+                } else {
+                    m.duration_ms
+                },
+            }
+        });
+        let next = Status {
+            link: self.link,
+            active: self.active,
+            state: self.state.name(),
+            track,
+            quality: self.quality.clone(),
+            position_ms: self.position_now(),
+            position_at_ms: codec::now_ms(),
+            max_quality: status::max_quality_label(self.max_quality).into(),
+        };
+        self.status.send_if_modified(|s| {
+            let changed = *s != next;
+            *s = next;
+            changed
+        });
     }
 
     pub async fn run(mut self, mut events: mpsc::Receiver<SessionEvent>) {
@@ -253,7 +309,16 @@ impl Player {
 
     async fn handle(&mut self, ev: SessionEvent) {
         match ev {
-            SessionEvent::Connected | SessionEvent::Disconnected => self.active = false,
+            SessionEvent::Connected => {
+                self.active = false;
+                self.link = Link::Connected;
+                self.publish();
+            }
+            SessionEvent::Disconnected => {
+                self.active = false;
+                self.link = Link::Lost;
+                self.publish();
+            }
             SessionEvent::Active(true) => {
                 self.active = true;
                 if let Ok(Some(v)) = self.renderer.volume().await {
@@ -274,6 +339,7 @@ impl Player {
                 self.on_renderer = false;
                 self.seeked_at = None;
                 info!("renderer deactivated");
+                self.publish();
             }
             SessionEvent::SetState(s) => {
                 if self.active {
@@ -300,6 +366,7 @@ impl Player {
                     "max quality changed, applies from the next track"
                 );
                 self.max_quality = q;
+                self.publish();
             }
         }
     }
@@ -323,6 +390,14 @@ impl Player {
                 self.current = Some(item);
                 self.on_renderer = false;
                 self.duration_ms = 0;
+                self.quality = None;
+                self.meta = match self.qobuz.track(item.track_id).await {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        debug!(track_id = item.track_id, error = %e, "no track metadata");
+                        None
+                    }
+                };
                 if self.state == State::Playing {
                     self.renderer.stop().await.ok();
                 }
@@ -388,6 +463,10 @@ impl Player {
 
     /// Fetch the stream, hand it to the renderer, start it.
     async fn start(&mut self, item: Item, start_ms: u32) {
+        if self.current != Some(item) {
+            self.meta = None;
+        }
+        self.quality = None;
         self.current = Some(item);
         self.on_renderer = false;
         self.seeked_at = None;
@@ -425,6 +504,13 @@ impl Player {
             }
         });
         self.duration_ms = meta.duration_ms;
+        self.meta = Some(meta.clone());
+        self.quality = Some(status::quality_label(
+            file.format_id,
+            file.sampling_rate_hz,
+            file.bit_depth,
+        ));
+        self.publish();
         let url = self
             .relay
             .register(item.track_id, &file.url, &file.mime_type)
@@ -627,6 +713,7 @@ impl Player {
     }
 
     async fn send_state(&mut self) {
+        self.publish();
         if !self.active {
             return;
         }

@@ -15,6 +15,8 @@ const RENDERING_CONTROL: &str = "urn:schemas-upnp-org:service:RenderingControl:1
 #[derive(Debug, Clone)]
 pub struct Renderer {
     pub friendly_name: String,
+    /// Manufacturer and model from the description, e.g. "KEF LSX".
+    pub model: String,
     pub av_transport: Url,
     pub rendering_control: Option<Url>,
     http: reqwest::Client,
@@ -50,6 +52,34 @@ fn parse_bool(s: &str) -> Option<bool> {
         "1" | "true" | "yes" => Some(true),
         "0" | "false" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// "Manufacturer Model" from a device description, without repeating the
+/// manufacturer when the model name already starts with it.
+pub fn parse_model(xml: &str) -> String {
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return String::new();
+    };
+    let Some(device) = doc.descendants().find(|n| n.tag_name().name() == "device") else {
+        return String::new();
+    };
+    let text = |name: &str| {
+        device
+            .children()
+            .find(|c| c.tag_name().name() == name)
+            .and_then(|c| c.text())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let (maker, model) = (text("manufacturer"), text("modelName"));
+    if maker.is_empty() || model.to_lowercase().starts_with(&maker.to_lowercase()) {
+        model
+    } else if model.is_empty() {
+        maker
+    } else {
+        format!("{maker} {model}")
     }
 }
 
@@ -220,10 +250,36 @@ impl Renderer {
         let (friendly_name, av_transport, rendering_control) = parse_description(&xml, &url)?;
         Ok(Self {
             friendly_name,
+            model: parse_model(&xml),
             av_transport,
             rendering_control,
             http,
         })
+    }
+
+    /// A renderer at `base` that is never asked for its description.
+    #[cfg(test)]
+    pub fn for_test(base: &str) -> Self {
+        let base = Url::parse(base).unwrap();
+        Self {
+            friendly_name: "Test Renderer".into(),
+            model: "Test Model".into(),
+            av_transport: base.join("/AVTransport/ctrl").unwrap(),
+            rendering_control: Some(base.join("/RenderingControl/ctrl").unwrap()),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(1))
+                .build()
+                .unwrap(),
+        }
+    }
+
+    /// The renderer's host (and port), from its control URL.
+    pub fn address(&self) -> String {
+        match (self.av_transport.host_str(), self.av_transport.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => String::new(),
+        }
     }
 
     async fn soap(
@@ -415,6 +471,24 @@ mod tests {
         assert_eq!(parse_bool("0"), Some(false));
         assert_eq!(parse_bool("no"), Some(false));
         assert_eq!(parse_bool(""), None);
+    }
+
+    #[test]
+    fn model_from_description() {
+        let with = |maker: &str, model: &str| {
+            LSX.replace(
+                "<friendlyName>",
+                &format!(
+                    "<manufacturer>{maker}</manufacturer><modelName>{model}</modelName><friendlyName>"
+                ),
+            )
+        };
+        assert_eq!(parse_model(&with("KEF", "SP3994")), "KEF SP3994");
+        assert_eq!(parse_model(&with("Sonos", "Sonos One")), "Sonos One");
+        assert_eq!(parse_model(&with("", "Box")), "Box");
+        assert_eq!(parse_model(&with("Acme", "")), "Acme");
+        assert_eq!(parse_model(LSX), "");
+        assert_eq!(parse_model("not xml"), "");
     }
 
     #[test]

@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{{NAME}}</title>
+<style>
+  :root {
+    --bg: #f4f4f6; --card: #fff; --text: #1c1c1e; --muted: #6e6e73;
+    --line: #e3e3e8; --accent: #0a7cff; --ok: #1f9d55; --warn: #c27c0e; --bad: #d93025;
+    --track: #e3e3e8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121214; --card: #1d1d20; --text: #f2f2f4; --muted: #9a9aa2;
+      --line: #2c2c31; --accent: #4c9dff; --ok: #3ccf7a; --warn: #f0b43c; --bad: #ff6b5e;
+      --track: #34343a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
+  h1 { font-size: 1.5rem; margin: 0; overflow-wrap: anywhere; }
+  h2 { font-size: .8rem; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); margin: 0 0 .75rem; }
+  .pill {
+    display: inline-flex; align-items: center; gap: .45rem; flex-shrink: 0;
+    padding: .3rem .7rem; border-radius: 999px; background: var(--card);
+    border: 1px solid var(--line); font-size: .85rem; white-space: nowrap;
+  }
+  .dot { width: .55rem; height: .55rem; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 1rem 1.1rem; margin-bottom: 1rem; }
+  .banner { border-color: var(--bad); color: var(--bad); }
+  .now { display: flex; gap: 1rem; align-items: center; }
+  .art {
+    width: 96px; height: 96px; border-radius: 8px; flex-shrink: 0; object-fit: cover;
+    background: var(--track);
+  }
+  .meta { min-width: 0; flex: 1; }
+  .title { font-size: 1.1rem; font-weight: 600; overflow-wrap: anywhere; }
+  .sub { color: var(--muted); overflow-wrap: anywhere; }
+  .badge {
+    display: inline-block; margin-top: .4rem; padding: .1rem .5rem; border-radius: 6px;
+    font-size: .78rem; border: 1px solid var(--line); color: var(--muted);
+  }
+  .badge.hires { color: var(--warn); border-color: currentColor; }
+  .progress { margin-top: 1rem; }
+  .bar { height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+  .fill { height: 100%; width: 0; background: var(--accent); }
+  .times { display: flex; justify-content: space-between; font-size: .8rem; color: var(--muted); margin-top: .3rem; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); margin: 0; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .35rem 1rem; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; display: flex; align-items: center; gap: .45rem; }
+  .vol { display: inline-block; width: 5rem; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+  .vol > span { display: block; height: 100%; background: var(--muted); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  .btn {
+    display: inline-block; padding: .45rem .9rem; border-radius: 8px; font: inherit; cursor: pointer;
+    border: 1px solid var(--line); background: transparent; color: var(--text); text-decoration: none;
+  }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .note { color: var(--muted); font-size: .85rem; margin: .75rem 0 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>{{NAME}}</h1>
+    <span class="pill"><span id="link-dot" class="dot"></span><span id="link-text">Loading…</span></span>
+  </header>
+
+  <div id="banner" class="card banner" hidden></div>
+
+  <section class="card">
+    <h2>Now playing</h2>
+    <div id="track" hidden>
+      <div class="now">
+        <img id="art" class="art" alt="">
+        <div class="meta">
+          <div id="title" class="title"></div>
+          <div id="artist" class="sub"></div>
+          <div id="album" class="sub"></div>
+          <span id="quality" class="badge" hidden></span>
+        </div>
+      </div>
+      <div class="progress">
+        <div class="bar"><div id="fill" class="fill"></div></div>
+        <div class="times"><span id="pos">0:00</span><span id="state"></span><span id="dur">0:00</span></div>
+      </div>
+    </div>
+    <p id="no-track" class="empty">Nothing playing. In the Qobuz app on this network, pick <b>{{NAME}}</b> as the speaker.</p>
+  </section>
+
+  <section class="card">
+    <h2>Renderer</h2>
+    <dl>
+      <dt>Speaker</dt><dd id="r-name"></dd>
+      <dt>Model</dt><dd id="r-model"></dd>
+      <dt>Address</dt><dd id="r-addr"></dd>
+      <dt>Status</dt><dd><span id="r-dot" class="dot"></span><span id="r-state"></span></dd>
+      <dt>Volume</dt><dd><span class="vol"><span id="r-vol-bar"></span></span><span id="r-vol"></span></dd>
+    </dl>
+  </section>
+
+  <section class="card">
+    <h2>Qobuz account</h2>
+    <div id="in" class="row" hidden>
+      <div>Logged in as <b id="user"></b></div>
+      <form method="post" action="/auth/logout"><button class="btn">Log out</button></form>
+    </div>
+    <div id="out" hidden>
+      <a class="btn primary" href="/auth/login">Log in to Qobuz</a>
+      <p class="note">You sign in on qobuz.com. This speaker never sees your password.</p>
+    </div>
+    <p class="note">Highest quality: <span id="maxq"></span></p>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const ERRORS = {
+  "no host": "Login failed: the browser did not say which address it used.",
+  "missing code": "Login failed: Qobuz sent no login code back.",
+  "exchange failed": "Login failed: Qobuz did not accept the login code. Try again.",
+};
+const TRANSPORT = {
+  playing: "Playing", paused: "Paused", stopped: "Stopped",
+  transitioning: "Starting", no_media: "Idle", other: "Unknown",
+};
+const STATE = { playing: "Playing", paused: "Paused", loading: "Starting…", stopped: "Stopped" };
+
+let last = null;      // last /api/status answer
+let receivedAt = 0;   // Date.now() when it arrived
+
+function fmt(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+function setDot(el, kind) { el.className = "dot" + (kind ? " " + kind : ""); }
+
+function link(s) {
+  const p = s.player;
+  if (!s.account.logged_in) return ["warn", "Not logged in"];
+  if (p.link === "lost") return ["warn", "Reconnecting to Qobuz"];
+  if (p.link === "waiting") return ["", "Waiting for the app"];
+  if (!p.active) return ["", "Another speaker is playing"];
+  if (p.state === "playing") return ["ok", "Playing"];
+  if (p.state === "loading") return ["ok", "Starting"];
+  if (p.state === "paused") return ["ok", "Paused"];
+  return ["ok", "Connected"];
+}
+
+function position() {
+  const p = last.player, t = p.track;
+  let pos = p.position_ms;
+  if (p.state === "playing") pos += (last.now_ms - p.position_at_ms) + (Date.now() - receivedAt);
+  return t && t.duration_ms ? Math.min(pos, t.duration_ms) : pos;
+}
+
+function tick() {
+  if (!last || !last.player.track) return;
+  const dur = last.player.track.duration_ms, pos = position();
+  $("pos").textContent = fmt(pos);
+  $("fill").style.width = dur ? (100 * pos / dur).toFixed(2) + "%" : "0";
+}
+
+function render(s) {
+  const p = s.player, t = p.track, r = s.renderer;
+  const [kind, text] = link(s);
+  setDot($("link-dot"), kind);
+  $("link-text").textContent = text;
+
+  $("track").hidden = !t;
+  $("no-track").hidden = !!t;
+  if (t) {
+    $("title").textContent = t.title || `Track ${t.track_id}`;
+    $("artist").textContent = t.artist;
+    $("album").textContent = t.album;
+    if (t.art_url) { if ($("art").getAttribute("src") !== t.art_url) $("art").src = t.art_url; }
+    else $("art").removeAttribute("src");
+    $("quality").hidden = !p.quality;
+    $("quality").textContent = p.quality || "";
+    $("quality").className = "badge" + (p.quality && p.quality.startsWith("Hi-Res") ? " hires" : "");
+    $("state").textContent = p.active ? STATE[p.state] || "" : "";
+    $("dur").textContent = t.duration_ms ? fmt(t.duration_ms) : "–:––";
+  }
+
+  $("r-name").textContent = r.name;
+  $("r-model").textContent = r.model || "–";
+  $("r-addr").textContent = r.address;
+  setDot($("r-dot"), r.reachable ? "ok" : "bad");
+  $("r-state").textContent = r.reachable ? TRANSPORT[r.transport] || "Answering" : "Not answering";
+  const vol = r.volume;
+  $("r-vol-bar").style.width = vol == null ? "0" : vol + "%";
+  $("r-vol").textContent = vol == null ? "–" : `${vol}%` + (r.muted ? " (muted)" : "");
+
+  $("in").hidden = !s.account.logged_in;
+  $("out").hidden = s.account.logged_in;
+  $("user").textContent = s.account.name || `user ${s.account.user_id}`;
+  $("maxq").textContent = p.max_quality;
+}
+
+function banner(text) {
+  $("banner").hidden = !text;
+  $("banner").textContent = text || "";
+}
+
+const loginError = new URLSearchParams(location.search).get("error");
+
+async function refresh() {
+  try {
+    const res = await fetch("/api/status", { cache: "no-store" });
+    if (!res.ok) throw new Error(res.status);
+    last = await res.json();
+    receivedAt = Date.now();
+    render(last);
+    tick();
+    banner(loginError ? ERRORS[loginError] || `Login failed: ${loginError}` : "");
+  } catch (e) {
+    banner("The speaker program is not answering. Is it still running?");
+    setDot($("link-dot"), "bad");
+    $("link-text").textContent = "Offline";
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+setInterval(tick, 250);
+</script>
+<noscript><p style="text-align:center">This page needs JavaScript.</p></noscript>
+</body>
+</html>

@@ -6,6 +6,7 @@ mod connect;
 mod player;
 mod qobuz;
 mod relay;
+mod status;
 mod upnp;
 mod web;
 
@@ -135,20 +136,17 @@ async fn main() -> Result<()> {
     let (tokens_tx, tokens_rx) = watch::channel(None);
     let (out_tx, out_rx) = mpsc::channel(64);
     let (ev_tx, ev_rx) = mpsc::channel(64);
+    let (status_tx, status_rx) = watch::channel(status::Status::new(args.max_quality));
 
-    let site = web::Web {
-        qobuz: qobuz.clone(),
-        device: device.clone(),
-        renderer_name: renderer.friendly_name.clone(),
-    }
-    .router()
-    .merge(
-        connect::discovery::Discovery {
-            device: device.clone(),
-            tokens: tokens_tx,
-        }
-        .router(),
-    );
+    let site = web::Web::new(qobuz.clone(), device.clone(), renderer.clone(), status_rx)
+        .router()
+        .merge(
+            connect::discovery::Discovery {
+                device: device.clone(),
+                tokens: tokens_tx,
+            }
+            .router(),
+        );
 
     let _mdns = connect::discovery::announce(&device, ip, args.http_port)?;
 
@@ -164,6 +162,7 @@ async fn main() -> Result<()> {
         relay.clone(),
         out_tx,
         args.max_quality,
+        status_tx,
     );
 
     info!(
