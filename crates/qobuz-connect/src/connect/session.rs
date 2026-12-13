@@ -171,7 +171,9 @@ impl Session {
             .context("bad websocket endpoint")?;
         let h = req.headers_mut();
         h.insert("Origin", HeaderValue::from_static("https://play.qobuz.com"));
-        h.insert("Sec-WebSocket-Protocol", HeaderValue::from_static("qws"));
+        // No `Sec-WebSocket-Protocol: qws`: qobuz-proxy sends it, but the
+        // server never echoes it back, and tungstenite then fails the
+        // handshake ("Server sent no subprotocol"). The server ignores it.
         info!(endpoint = %tokens.endpoint.get(..40).unwrap_or(&tokens.endpoint), "qconnect connecting");
         let (mut ws, _) = tokio::time::timeout(
             Duration::from_secs(15),
