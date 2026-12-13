@@ -20,6 +20,7 @@ pub mod frame {
 pub mod msg {
     pub const RNDR_SRVR_JOIN_SESSION: i32 = 21;
     pub const RNDR_SRVR_STATE_UPDATED: i32 = 23;
+    pub const RNDR_SRVR_RENDERER_ACTION: i32 = 24;
     pub const RNDR_SRVR_VOLUME_CHANGED: i32 = 25;
     pub const RNDR_SRVR_FILE_AUDIO_QUALITY_CHANGED: i32 = 26;
     pub const SRVR_RNDR_SET_STATE: i32 = 41;
@@ -280,6 +281,21 @@ pub fn state_updated(r: &StateReport) -> pb::QConnectMessage {
     }
 }
 
+/// `RndrSrvrRendererAction.action`: move the queue to its next item.
+pub const ACTION_NEXT: i32 = 2;
+
+/// Asks the server to advance the queue (the official web client's NEXT).
+pub fn renderer_action_next() -> pb::QConnectMessage {
+    pb::QConnectMessage {
+        message_type: Some(msg::RNDR_SRVR_RENDERER_ACTION),
+        rndr_srvr_renderer_action: Some(pb::RndrSrvrRendererAction {
+            seek_position: None,
+            action: Some(ACTION_NEXT),
+        }),
+        ..Default::default()
+    }
+}
+
 pub fn volume_changed(volume: u32) -> pb::QConnectMessage {
     pb::QConnectMessage {
         message_type: Some(msg::RNDR_SRVR_VOLUME_CHANGED),
@@ -395,6 +411,13 @@ mod tests {
         let caps = j.device_info.unwrap().capabilities.unwrap();
         assert_eq!(caps.max_audio_quality, Some(3));
         assert_eq!(caps.volume_remote_control, Some(2));
+    }
+
+    #[test]
+    fn next_action_shape() {
+        let m = renderer_action_next();
+        assert_eq!(m.message_type, Some(24));
+        assert_eq!(m.rndr_srvr_renderer_action.unwrap().action, Some(2));
     }
 
     #[test]
