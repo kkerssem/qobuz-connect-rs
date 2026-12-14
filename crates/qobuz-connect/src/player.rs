@@ -141,6 +141,13 @@ pub fn wrapped_to_start(last_ms: Option<u32>, now_ms: u32, duration_ms: u32) -> 
         && now_ms < RESTART_WINDOW_MS
 }
 
+/// The renderer stopped at the end of the track, not halfway: last seen
+/// within the end window, or we cannot tell (no position or duration yet).
+/// A stop earlier on came from outside Qobuz (another app on the speaker).
+pub fn stopped_at_end(last_ms: Option<u32>, duration_ms: u32) -> bool {
+    duration_ms == 0 || last_ms.is_none_or(|l| l.saturating_add(END_WINDOW_MS) >= duration_ms)
+}
+
 /// The renderer plays from (about) the start position, so it can be unmuted.
 pub fn landed(ts: TransportState, position_ms: Option<u32>, start_ms: u32) -> bool {
     ts == TransportState::Playing
@@ -844,8 +851,24 @@ impl Player {
                 self.send_state().await;
             }
             (State::Playing, TransportState::Stopped | TransportState::NoMedia) => {
-                if self.seen_playing || self.loaded_at.elapsed() > Duration::from_secs(15) {
+                if !self.seen_playing && self.loaded_at.elapsed() <= Duration::from_secs(15) {
+                    // Still starting up: not stopped yet.
+                } else if stopped_at_end(self.renderer_pos, self.duration_ms) {
                     self.track_ended().await;
+                } else {
+                    // Stopped halfway by another app (the Loxone audioserver
+                    // pauses an LSX with Stop): hold the track as paused. The
+                    // renderer lost it, so a play loads it again from here.
+                    let p = self.renderer_pos.unwrap_or_else(|| self.position_now());
+                    info!(
+                        position_ms = p,
+                        "renderer stopped outside qobuz, holding as paused"
+                    );
+                    self.state = State::Paused;
+                    self.on_renderer = false;
+                    self.renderer_pos = None;
+                    self.set_position(p);
+                    self.send_state().await;
                 }
             }
             (State::Paused, TransportState::Playing) => {
@@ -1198,6 +1221,17 @@ mod tests {
         // Duration unknown, or a track shorter than the window.
         assert!(!wrapped_to_start(Some(205_000), 0, 0));
         assert!(!wrapped_to_start(Some(9_000), 0, 10_000));
+    }
+
+    #[test]
+    fn a_stop_halfway_is_not_an_end() {
+        // Last seen at 3:25 of 3:28: the track ran out.
+        assert!(stopped_at_end(Some(205_000), 208_000));
+        // Last seen at 1:00: stopped from outside (Loxone's pause).
+        assert!(!stopped_at_end(Some(60_000), 208_000));
+        // Nothing to go on: keep ending the track as before.
+        assert!(stopped_at_end(None, 208_000));
+        assert!(stopped_at_end(Some(60_000), 0));
     }
 
     #[test]
