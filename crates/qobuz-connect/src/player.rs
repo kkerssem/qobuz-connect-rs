@@ -40,6 +40,11 @@ const START_TRUST_AFTER: Duration = Duration::from_millis(2_000);
 const SKIP_WAIT: Duration = Duration::from_secs(10);
 /// Stop after this many unplayable tracks in a row instead of asking on.
 const MAX_SKIPS: u32 = 20;
+/// The renderer was this close to the end of the track before it jumped back
+/// to the start ...
+const END_WINDOW_MS: u32 = 15_000;
+/// ... and is now this close to the start: the track ended.
+const RESTART_WINDOW_MS: u32 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -127,6 +132,15 @@ pub fn settling_after_seek(state: State, ts: TransportState, since_seek: Option<
         && since_seek.is_some_and(|d| d < SEEK_GRACE)
 }
 
+/// The renderer went from the end of the track back to the start while still
+/// reporting PLAYING. The KEF LSX can end a track like that instead of going
+/// to STOPPED.
+pub fn wrapped_to_start(last_ms: Option<u32>, now_ms: u32, duration_ms: u32) -> bool {
+    duration_ms > END_WINDOW_MS
+        && last_ms.is_some_and(|l| l.saturating_add(END_WINDOW_MS) >= duration_ms)
+        && now_ms < RESTART_WINDOW_MS
+}
+
 /// The renderer plays from (about) the start position, so it can be unmuted.
 pub fn landed(ts: TransportState, position_ms: Option<u32>, start_ms: u32) -> bool {
     ts == TransportState::Playing
@@ -178,14 +192,21 @@ impl State {
 }
 
 /// An event that ends a wait for the renderer: the app wants something else
-/// (another track, a pause, a seek) or the session changed.
+/// (another track, a pause, a seek) or the session changed. A `SET_STATE`
+/// that only updates the queue (the app sends one right after a play) is not
+/// a command: it waits until the renderer is done.
 pub fn interrupts(ev: &SessionEvent) -> bool {
-    !matches!(
-        ev,
+    match ev {
+        SessionEvent::SetState(s) => {
+            s.playing_state.is_some()
+                || s.current_position.is_some()
+                || s.current_queue_item.is_some()
+        }
         SessionEvent::SetVolume { .. }
-            | SessionEvent::SetMaxQuality(_)
-            | SessionEvent::Active(true)
-    )
+        | SessionEvent::SetMaxQuality(_)
+        | SessionEvent::Active(true) => false,
+        _ => true,
+    }
 }
 
 pub struct Player {
@@ -212,6 +233,9 @@ pub struct Player {
     loaded_at: Instant,
     /// Set by a seek, cleared once the renderer reports PLAYING again.
     seeked_at: Option<Instant>,
+    /// The last position the renderer reported while playing this track,
+    /// forgotten on a seek or a new track.
+    renderer_pos: Option<u32>,
     paused_stop_polls: u8,
     /// A track Qobuz has no stream for, and when we asked the server for the
     /// next one. The app keeps seeing it as loading meanwhile.
@@ -256,6 +280,7 @@ impl Player {
             seen_playing: false,
             loaded_at: Instant::now(),
             seeked_at: None,
+            renderer_pos: None,
             paused_stop_polls: 0,
             skipping: None,
             skips: 0,
@@ -447,6 +472,7 @@ impl Player {
                 }
                 self.current = Some(item);
                 self.on_renderer = false;
+                self.renderer_pos = None;
                 self.duration_ms = 0;
                 self.quality = None;
                 self.skipping = None;
@@ -490,6 +516,7 @@ impl Player {
                             Ok(()) => self.seeked_at = Some(Instant::now()),
                             Err(e) => warn!(error = %e, "seek failed"),
                         }
+                        self.renderer_pos = None;
                     }
                     self.set_position(p);
                 }
@@ -542,6 +569,7 @@ impl Player {
         self.current = Some(item);
         self.on_renderer = false;
         self.seeked_at = None;
+        self.renderer_pos = None;
         self.state = State::Loading;
         self.set_position(start_ms);
         self.send_state().await;
@@ -745,6 +773,7 @@ impl Player {
             }
         }
         self.seeked_at = Some(Instant::now());
+        self.renderer_pos = None;
         let seeked = Instant::now();
         let deadline = seeked + START_LAND_WINDOW;
         // Some renderers report the new position at once while still playing
@@ -791,8 +820,18 @@ impl Player {
         match (self.state, ts) {
             (State::Playing, TransportState::Playing) => {
                 self.seen_playing = true;
-                self.seeked_at = None;
+                let seeking = self.seeked_at.take().is_some();
                 if let Ok(Some(p)) = self.renderer.position().await {
+                    if !seeking && wrapped_to_start(self.renderer_pos, p, self.duration_ms) {
+                        info!(
+                            last_ms = self.renderer_pos,
+                            duration_ms = self.duration_ms,
+                            "renderer back at the start while playing"
+                        );
+                        self.track_ended().await;
+                        return;
+                    }
+                    self.renderer_pos = (!seeking).then_some(p);
                     self.set_position(p);
                 }
             }
@@ -1147,12 +1186,53 @@ mod tests {
     }
 
     #[test]
+    fn back_at_the_start_after_the_end_is_an_end() {
+        // The LSX at the end of a 3:28 track: last seen at 3:25, now 0:00.
+        assert!(wrapped_to_start(Some(205_000), 0, 208_000));
+        assert!(wrapped_to_start(Some(194_000), 1_000, 208_000));
+        // Still playing on, or the first poll of a track.
+        assert!(!wrapped_to_start(Some(205_000), 206_000, 208_000));
+        assert!(!wrapped_to_start(None, 0, 208_000));
+        // Back at the start from the middle: not an end.
+        assert!(!wrapped_to_start(Some(120_000), 0, 208_000));
+        // Duration unknown, or a track shorter than the window.
+        assert!(!wrapped_to_start(Some(205_000), 0, 0));
+        assert!(!wrapped_to_start(Some(9_000), 0, 10_000));
+    }
+
+    #[test]
     fn only_commands_interrupt_a_wait() {
         assert!(interrupts(&SessionEvent::SetState(set_state(
             Some(playing::PAUSED),
             None,
             None
         ))));
+        assert!(interrupts(&SessionEvent::SetState(set_state(
+            None,
+            Some(30_000),
+            None
+        ))));
+        assert!(interrupts(&SessionEvent::SetState(set_state(
+            None,
+            None,
+            Some(pb::QueueTrackRef {
+                queue_item_id: Some(2),
+                track_id: Some(200),
+                context_uuid: None,
+            })
+        ))));
+        // Queue only, as the app sends right after a play: not a command.
+        let mut queue_only = set_state(None, None, None);
+        queue_only.queue_version = Some(pb::QueueVersion {
+            major: Some(34),
+            minor: Some(2),
+        });
+        queue_only.next_queue_item = Some(pb::QueueTrackRef {
+            queue_item_id: Some(1),
+            track_id: Some(19487307),
+            context_uuid: None,
+        });
+        assert!(!interrupts(&SessionEvent::SetState(queue_only)));
         assert!(interrupts(&SessionEvent::Active(false)));
         assert!(interrupts(&SessionEvent::Disconnected));
         assert!(!interrupts(&SessionEvent::SetVolume {
