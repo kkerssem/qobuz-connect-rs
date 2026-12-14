@@ -178,14 +178,21 @@ impl State {
 }
 
 /// An event that ends a wait for the renderer: the app wants something else
-/// (another track, a pause, a seek) or the session changed.
+/// (another track, a pause, a seek) or the session changed. A `SET_STATE`
+/// that only updates the queue (the app sends one right after a play) is not
+/// a command: it waits until the renderer is done.
 pub fn interrupts(ev: &SessionEvent) -> bool {
-    !matches!(
-        ev,
+    match ev {
+        SessionEvent::SetState(s) => {
+            s.playing_state.is_some()
+                || s.current_position.is_some()
+                || s.current_queue_item.is_some()
+        }
         SessionEvent::SetVolume { .. }
-            | SessionEvent::SetMaxQuality(_)
-            | SessionEvent::Active(true)
-    )
+        | SessionEvent::SetMaxQuality(_)
+        | SessionEvent::Active(true) => false,
+        _ => true,
+    }
 }
 
 pub struct Player {
@@ -1153,6 +1160,32 @@ mod tests {
             None,
             None
         ))));
+        assert!(interrupts(&SessionEvent::SetState(set_state(
+            None,
+            Some(30_000),
+            None
+        ))));
+        assert!(interrupts(&SessionEvent::SetState(set_state(
+            None,
+            None,
+            Some(pb::QueueTrackRef {
+                queue_item_id: Some(2),
+                track_id: Some(200),
+                context_uuid: None,
+            })
+        ))));
+        // Queue only, as the app sends right after a play: not a command.
+        let mut queue_only = set_state(None, None, None);
+        queue_only.queue_version = Some(pb::QueueVersion {
+            major: Some(34),
+            minor: Some(2),
+        });
+        queue_only.next_queue_item = Some(pb::QueueTrackRef {
+            queue_item_id: Some(1),
+            track_id: Some(19487307),
+            context_uuid: None,
+        });
+        assert!(!interrupts(&SessionEvent::SetState(queue_only)));
         assert!(interrupts(&SessionEvent::Active(false)));
         assert!(interrupts(&SessionEvent::Disconnected));
         assert!(!interrupts(&SessionEvent::SetVolume {
