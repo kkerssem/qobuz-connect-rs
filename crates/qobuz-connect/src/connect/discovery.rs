@@ -21,6 +21,10 @@ use crate::qobuz::APP_ID;
 
 pub const SERVICE_TYPE: &str = "_qobuz-connect._tcp.local.";
 
+/// Qobuz Connect SDK version we announce, not our own version. The macOS
+/// desktop app (seen in 8.3.0) skips speakers that announce less than 0.9.5.
+const SDK_VERSION: &str = "1.0.1";
+
 /// Display string the app expects in `get-display-info`.
 pub fn quality_display(format_id: u32) -> &'static str {
     match format_id {
@@ -186,7 +190,7 @@ pub fn announce(device: &Device, ip: IpAddr, port: u16) -> anyhow::Result<Announ
     let props = [
         ("path", "/streamcore"),
         ("type", device.device_type.name()),
-        ("sdk_version", concat!("rs-", env!("CARGO_PKG_VERSION"))),
+        ("sdk_version", SDK_VERSION),
         ("Name", device.name.as_str()),
         ("device_uuid", uuid.as_str()),
     ];
@@ -221,6 +225,13 @@ mod tests {
             "Kef-LSX-office"
         );
         assert_eq!(sanitize_service_name("a_b"), "a_b");
+    }
+
+    #[test]
+    fn sdk_version_is_accepted_by_the_desktop_app() {
+        let parts: Vec<u32> = SDK_VERSION.split('.').map(|p| p.parse().unwrap()).collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts >= vec![0, 9, 5]);
     }
 
     #[tokio::test]
